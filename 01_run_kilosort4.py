@@ -648,6 +648,11 @@ def main():
     )
     args = parser.parse_args()
 
+    # ── Parallelise SpikeInterface chunk I/O (write_binary_recording etc.) ──
+    # Without this, SpikeInterface uses n_jobs=1 and prints "no parallelization".
+    # n_jobs=-1 uses all logical CPU cores; chunk_duration controls memory use.
+    si.set_global_job_kwargs(n_jobs=-1, chunk_duration="1s", progress_bar=True)
+
     # ── GPU check — fail fast before any preprocessing ────────────
     import torch
     if not torch.cuda.is_available():
