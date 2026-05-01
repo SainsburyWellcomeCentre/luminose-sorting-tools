@@ -310,3 +310,26 @@ CUDA support, or the GPU driver needs a restart.
 
 The raw data path (`/mnt/ssd2tb/LUMS0013/luminose_hf_NPX`) is not mounted or
 is empty.  Check that the SSD is mounted and the session folders are present.
+
+---
+
+### `Could not load the Qt platform plugin "xcb"` / core dumped
+
+Kilosort4 generates drift-correction plots via matplotlib, which on a headless
+server tries to open a Qt window and crashes hard (IOT instruction / core dump)
+after drift correction completes.
+
+The script sets `QT_QPA_PLATFORM=offscreen` and `MPLBACKEND=Agg` at startup to
+prevent this — no action needed if you are running the current version.
+
+If you still see this crash after updating, you can set the variables manually
+before invoking the script:
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+export MPLBACKEND=Agg
+conda run -n spikesort python 01_run_kilosort4.py --overwrite
+```
+
+The `--overwrite` flag is required here because the shank that crashed has an
+incomplete `kilosort4/` output folder and would otherwise be skipped.

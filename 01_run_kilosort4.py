@@ -59,6 +59,10 @@ Usage
   conda run -n spikesort python 01_run_kilosort4.py --overwrite
 """
 
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("MPLBACKEND", "Agg")
+
 import argparse
 import json
 import logging
