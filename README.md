@@ -28,11 +28,17 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
 | Probe | NP2013 — Neuropixels 2.0 multishank, 4 shanks × 96 ch = 384 ch |
 | Sample rate | 30 kHz |
 | Acquisition | Open Ephys Binary (`.oebin` / `.dat`) |
-| GPU | NVIDIA GeForce RTX 3080 (10 GB VRAM) |
+| GPU | NVIDIA GeForce RTX 3080 (10 GiB VRAM) |
 | Conda env | `spikesort` |
 | SpikeInterface | 0.104.3 |
 | Kilosort4 | 4.1.7 |
 | PyTorch / CUDA | 2.11.0 / 13.0 |
+
+> **One GPU, one instance.** Running two copies of the script simultaneously
+> splits VRAM between them and causes CUDA out-of-memory during Kilosort4's
+> clustering phase.  Use `tmux` (see Quick start) to run a single background
+> session.  The script writes a per-session `.sort.lock` file and will refuse
+> to start a duplicate sort of the same session.
 
 ---
 
@@ -90,7 +96,13 @@ counts per shank — all in about a minute.  Check the numbers look reasonable
       {stream_folder}/                    ← e.g. Neuropix-PXI-110.ProbeA
         shank{0..3}/
           bad_channels.json               ← bad channels detected for this shank
-          kilosort4/                      ← Phy-compatible Kilosort4 output
+          kilosort4/
+            sorter_output/                ← Phy-compatible Kilosort4 output
+              spike_times.npy
+              spike_clusters.npy
+              params.py                   ← open this in Phy
+              …
+          .sort.lock                      ← present only while sorting is active
         preprocessing_report.json         ← session-level summary
     logs/
       run_kilosort4_{timestamp}.log
@@ -140,10 +152,10 @@ conda run -n spikesort python 01_run_kilosort4.py --overwrite
 | `--session NAME` | Process only the named session folder (exact folder name). |
 | `--overwrite` | Re-sort shanks that already have a completed `kilosort4/` output folder.  Without this flag, already-sorted shanks are skipped. |
 
-**Normal behaviour without `--overwrite`:** shanks with a completed
-`kilosort4/` folder are printed as `SKIPPED` and left untouched.  Shanks that
-previously failed (incomplete output) are automatically re-attempted — no flag
-needed.
+**Normal behaviour without `--overwrite`:** shanks whose `kilosort4/sorter_output/spike_times.npy`
+exists are printed as `SKIPPED` and left untouched.  Shanks that previously
+failed or were interrupted (incomplete output) are automatically re-attempted —
+no flag needed.
 
 ---
 
@@ -238,31 +250,55 @@ Configured in `KS4_PARAMS` at the top of `01_run_kilosort4.py`:
 Session-level summary: recording metadata, preprocessing steps applied, KS4
 parameters, and per-shank channel and unit counts.
 
-### `shank{n}/kilosort4/`
+### `shank{n}/kilosort4/sorter_output/`
 Standard Kilosort4 / Phy output: `spike_times.npy`, `spike_clusters.npy`,
 `templates.npy`, `cluster_group.tsv`, etc.  Open in
 [Phy](https://github.com/cortex-lab/phy) for manual curation:
 
 ```bash
 conda run -n spikesort phy template-gui \
-    /mnt/ssd2tb/LUMS0013/luminose_hf_kilosort/{session}/{stream}/shank0/kilosort4/params.py
+    /mnt/ssd2tb/LUMS0013/luminose_hf_kilosort/{session}/{stream}/shank0/kilosort4/sorter_output/params.py
 ```
 
 ---
 
-## Typical run times (estimated, RTX 3080)
+## Typical run times (RTX 3080, ~4 h recordings)
 
 | Step | Time per session |
 |---|---|
 | Phase shift (lazy, no I/O) | < 1 s |
-| Bad channel detection × 4 shanks | ~1 min |
-| Kilosort4 per shank (~90 ch, 4 h recording) | ~15–30 min |
-| **Total per session** | **~1–2 h** |
-| **All 3 sessions** | **~3–6 h** |
+| Bad channel detection × 4 shanks | ~2 min |
+| Kilosort4 per shank (~90 ch, 4 h recording) | ~1–4 h |
+| **Total per session** | **~5–16 h** |
+| **All 3 sessions** | **~15–50 h** |
 
 ---
 
 ## Troubleshooting
+
+### `CUDA out of memory` during clustering / `FAIL Shank N`
+
+The most common cause is **two script instances running simultaneously** for the
+same session.  Each sort uses ~6–7 GiB of the RTX 3080's 10 GiB VRAM; two
+concurrent sorts exceed VRAM during Kilosort4's clustering phase.
+
+Check for duplicate processes:
+
+```bash
+ps aux | grep 01_run_kilosort4
+```
+
+Kill any duplicate and re-run with `--overwrite` to restart the interrupted shank:
+
+```bash
+kill <duplicate-pid>
+conda run -n spikesort python 01_run_kilosort4.py --overwrite
+```
+
+The script now writes a `.sort.lock` file per session and will print a `SKIP`
+warning instead of starting a duplicate sort.
+
+---
 
 ### `FAIL Shank N → Folder ... kilosort4_output already exists`
 
