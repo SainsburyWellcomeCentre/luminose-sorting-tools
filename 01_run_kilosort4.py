@@ -9,6 +9,13 @@ Preprocessing applied before Kilosort4:
 
 Kilosort4 handles internally: high-pass filter, CAR, whitening, drift correction.
 
+GPU isolation:
+  Each shank's Kilosort4 sort runs in a freshly-spawned subprocess so the CUDA
+  context (and therefore all GPU allocations) is destroyed when the shank
+  finishes.  This prevents memory fragmentation from accumulating across shanks
+  on the 10 GiB RTX 3080, which was the cause of intermittent CUDA OOMs in
+  Kilosort4's clustering phase (`kmeans_plusplus` / `assign_iclust`).
+
 Output layout:
   {OUTPUT_ROOT}/
     {session}/{stream_folder}/
@@ -41,7 +48,12 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import argparse
 import json
 import logging
+import multiprocessing as mp
+import pickle
+import queue as _queue
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -64,24 +76,44 @@ NPX_DATA_ROOT = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_NPX")
 OUTPUT_ROOT   = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_kilosort")
 LOGS_DIR      = OUTPUT_ROOT / "logs"
 
-# SpikeInterface I/O parallelism.  Kept moderate: each persistent loky worker
-# process can hold a CUDA context (~300–800 MiB) that stays alive between tasks.
-# The sort step itself switches to n_jobs=1 (see sort_shank) to guarantee the
-# full 10 GiB VRAM is available for Kilosort4's clustering phase.
+# SpikeInterface I/O parallelism for parent-side preprocessing (bad-channel
+# detection, recording reads).  The Kilosort4 sort itself runs in a spawned
+# subprocess that forces n_jobs=1 internally so the full 10 GiB VRAM is
+# available for the clustering phase.
 _N_IO_JOBS = min(8, os.cpu_count() or 4)
 
+# Quality-first KS4 parameters.  cluster_downsampling and max_cluster_subset
+# are intentionally NOT set here so that Kilosort4's own defaults apply on the
+# first attempt (cluster_downsampling=20, max_cluster_subset=25000).  Those
+# defaults are KS4's recommended quality setting; lowering quality only
+# happens reactively in the OOM-retry path below.
 KS4_PARAMS = {
     "torch_device":    "cuda",
     "nblocks":         5,      # non-rigid drift (5 depth segments; 1=rigid, 0=none)
     "do_CAR":          True,
     "Th_universal":    9,
     "Th_learned":      8,
-    "batch_size":      60000,  # samples / GPU batch (~2 s at 30 kHz); halved on OOM retry
+    "batch_size":      60000,  # samples / GPU batch (~2 s at 30 kHz)
     "clear_cache":     True,   # flush GPU cache between batches to limit fragmentation
     "save_extra_vars": False,
     "use_binary_file": True,
     "delete_recording_dat": True,
     "skip_kilosort_preprocessing": False,
+}
+
+# OOM-retry overrides applied only if the first attempt raises a CUDA OOM.
+# Targets Kilosort4's clustering phase (`kmeans_plusplus` / `assign_iclust`),
+# which is where every OOM observed on the RTX 3080 has actually occurred —
+# `batch_size` reduction does NOT help, since it only sizes preprocessing /
+# spike-detection batches.  `cluster_downsampling=40` doubles the inverse
+# fraction of spikes used as clustering landmarks (default 20); the KS4 docs
+# note 5–20 is the typical quality range.  `max_cluster_subset=10000` caps the
+# per-center landmark spike count (default 25000).  Together these roughly
+# halve peak clustering VRAM at a modest accuracy cost.  On GPUs ≥16 GiB this
+# retry path normally never fires.
+KS4_OOM_RETRY_OVERRIDES = {
+    "cluster_downsampling": 40,
+    "max_cluster_subset":   10000,
 }
 
 
@@ -116,6 +148,84 @@ def _clear_gpu() -> None:
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
+
+
+def detect_gpus() -> list[dict]:
+    """Return one dict per CUDA device: {index, name, total_gib, free_gib}."""
+    if not torch.cuda.is_available():
+        return []
+    devices = []
+    for i in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(i)
+        free, total = torch.cuda.mem_get_info(device=i)
+        devices.append({
+            "index":     i,
+            "name":      props.name,
+            "total_gib": total / 1e9,
+            "free_gib":  free  / 1e9,
+        })
+    return devices
+
+
+class GpuSlotPool:
+    """Thread-safe pool of GPU indices.
+
+    Each slot represents a permission to run one Kilosort4 subprocess on the
+    given GPU.  `acquire()` blocks until a slot is free; `release()` returns
+    one.  By default we create one slot per detected GPU, which keeps each
+    sort fully isolated to its own VRAM (no quality compromise).  If the user
+    requests more slots than GPUs, slots are round-robined across GPUs and
+    multiple shanks may share a GPU — only safe on big-VRAM cards.
+    """
+
+    def __init__(self, slots: list[int]):
+        if not slots:
+            raise ValueError("GpuSlotPool needs at least one slot")
+        self._slots = list(slots)
+        self._available = list(slots)
+        self._cv = threading.Condition()
+
+    @property
+    def size(self) -> int:
+        return len(self._slots)
+
+    @property
+    def gpu_indices(self) -> list[int]:
+        return list(dict.fromkeys(self._slots))  # unique, preserve order
+
+    def acquire(self) -> int:
+        with self._cv:
+            while not self._available:
+                self._cv.wait()
+            return self._available.pop(0)
+
+    def release(self, gpu_idx: int) -> None:
+        with self._cv:
+            self._available.append(gpu_idx)
+            self._cv.notify()
+
+
+def build_gpu_pool(max_parallel: int) -> GpuSlotPool:
+    """Construct a GpuSlotPool sized to the available GPUs.
+
+    max_parallel = 0 → auto: one slot per detected GPU.
+    max_parallel > 0 → override: that many slots, round-robined across GPUs
+                                  (oversubscribes a GPU if max_parallel > #GPUs).
+    """
+    n_gpus = torch.cuda.device_count()
+    if n_gpus == 0:
+        raise RuntimeError("No CUDA devices available")
+    if max_parallel <= 0:
+        slots = list(range(n_gpus))
+    else:
+        slots = [i % n_gpus for i in range(max_parallel)]
+    return GpuSlotPool(slots)
+
+
+# Serializes Process.start() across threads so that the per-spawn manipulation
+# of CUDA_VISIBLE_DEVICES (which the spawn_target inherits at fork time) is
+# atomic w.r.t. other threads launching their own subprocesses.
+_SPAWN_LOCK = threading.Lock()
 
 
 # ── Session / stream discovery ─────────────────────────────────────────────────
@@ -203,30 +313,107 @@ def detect_bad_channels_per_shank(rec_ps: si.BaseRecording, log: logging.Logger)
 
 # ── Sorting helpers ────────────────────────────────────────────────────────────
 
-def _is_oom_error(exc: BaseException | None) -> bool:
-    """Walk the exception chain; return True if any link is a CUDA OOM error."""
-    seen: set[int] = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        if isinstance(exc, torch.cuda.OutOfMemoryError):
-            return True
-        if "out of memory" in str(exc).lower():
-            return True
-        exc = exc.__cause__ or exc.__context__
-    return False
+_OOM_MARKERS = ("out of memory", "outofmemoryerror", "cuda oom", "cudamalloc")
 
 
-def _run_sorter(rec: si.BaseRecording, ks_out: Path, params: dict) -> int:
-    """Run Kilosort4 in the local process; return unit count on success."""
-    sorting = ss.run_sorter(
-        "kilosort4",
-        rec,
-        folder=str(ks_out),
-        remove_existing_folder=True,
-        verbose=True,
-        **params,
+def _looks_like_oom(text: str) -> bool:
+    text = (text or "").lower()
+    return any(marker in text for marker in _OOM_MARKERS)
+
+
+def _sort_subprocess_target(rec_pickle: bytes, ks_out_str: str, params: dict, q) -> None:
+    """Run Kilosort4 inside a freshly-spawned subprocess.
+
+    Each subprocess gets its own CUDA context, so when it exits all GPU memory
+    (including any fragmentation accumulated during the sort) is fully
+    reclaimed.  The result — success or failure with an OOM flag — is sent back
+    via a multiprocessing.Queue.
+    """
+    # spawn() inherits parent env vars on Linux but be explicit so the
+    # subprocess is robust to being launched in other contexts too.
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    import traceback as _tb
+    try:
+        import spikeinterface.core as _si
+        import spikeinterface.sorters as _ss
+        # Single-threaded I/O inside the sort subprocess: extra loky workers
+        # would each create their own CUDA context and steal VRAM from KS4.
+        _si.set_global_job_kwargs(n_jobs=1, chunk_duration="1s", progress_bar=True)
+        rec = pickle.loads(rec_pickle)
+        sorting = _ss.run_sorter(
+            "kilosort4",
+            rec,
+            folder=ks_out_str,
+            remove_existing_folder=True,
+            verbose=True,
+            **params,
+        )
+        q.put({"status": "ok", "n_units": len(sorting.get_unit_ids())})
+    except BaseException as exc:
+        tb_str = _tb.format_exc()
+        is_oom = _looks_like_oom(f"{type(exc).__name__} {exc} {tb_str}")
+        q.put({
+            "status":    "oom" if is_oom else "fail",
+            "error":     f"{type(exc).__name__}: {exc}",
+            "traceback": tb_str,
+        })
+
+
+def _run_sorter_isolated(
+    rec: si.BaseRecording,
+    ks_out: Path,
+    params: dict,
+    gpu_idx: int,
+) -> dict:
+    """Spawn a subprocess pinned to one physical GPU and run Kilosort4 inside.
+
+    The child sees only the assigned GPU (via CUDA_VISIBLE_DEVICES set in the
+    parent at spawn time).  `torch_device="cuda"` therefore routes to that
+    GPU and "cuda:0" inside the child means the same physical device.
+
+    Returned dict keys:
+      status:    "ok" | "oom" | "fail"
+      n_units:   set on success
+      error:     short error message on failure
+      traceback: full traceback string on failure
+    """
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    rec_pickle = pickle.dumps(rec)
+    proc = ctx.Process(
+        target=_sort_subprocess_target,
+        args=(rec_pickle, str(ks_out), params, q),
     )
-    return len(sorting.get_unit_ids())
+
+    # Spawn captures the parent's env at the moment Process.start() is called.
+    # Lock so concurrent threads pinning to different GPUs don't clobber each
+    # other's CUDA_VISIBLE_DEVICES between the set and the start.  The lock
+    # is released before .join() so the (long-running) sort does not block
+    # other shanks from being spawned.
+    with _SPAWN_LOCK:
+        prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+        try:
+            proc.start()
+        finally:
+            if prev_cvd is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
+
+    proc.join()
+
+    try:
+        return q.get_nowait()
+    except _queue.Empty:
+        return {
+            "status":    "fail",
+            "error":     f"sort subprocess exited (code={proc.exitcode}) without returning a result",
+            "traceback": "",
+        }
 
 
 def _sort_complete(ks_out: Path) -> bool:
@@ -252,14 +439,17 @@ def sort_shank(
     dry_run: bool,
     overwrite: bool,
     log: logging.Logger,
+    gpu_idx: int,
 ) -> dict:
     """
-    Sort one shank with Kilosort4:
+    Sort one shank with Kilosort4 on the GPU specified by `gpu_idx`:
       1. Skip if output exists (--overwrite to force).
       2. Drop bad channels; abort if fewer than 10 good channels remain.
       3. Write bad_channels.json.
-      4. Clear GPU memory, log available VRAM, then run Kilosort4.
-         On CUDA OOM, retry with batch_size halved.
+      4. Log available VRAM on the assigned GPU, then run Kilosort4 in an
+         isolated subprocess pinned to that GPU via CUDA_VISIBLE_DEVICES.
+         On CUDA OOM, retry once on the same GPU with reduced clustering
+         landmarks (cluster_downsampling / max_cluster_subset).
     """
     ks_out   = output_dir / "kilosort4"
     bad_json = output_dir / "bad_channels.json"
@@ -313,75 +503,58 @@ def sort_shank(
 
     shank_clean = shank_rec.select_channels(good_ch_ids) if n_bad > 0 else shank_rec
 
-    # Drop to single-threaded I/O before sorting.  With n_jobs > 1, persistent
-    # loky workers can hold CUDA contexts that fragment VRAM and trigger OOM
-    # during Kilosort4's clustering phase.
-    _clear_gpu()
-    si.set_global_job_kwargs(n_jobs=1, chunk_duration="1s", progress_bar=True)
-    free_vram, total_vram = torch.cuda.mem_get_info()
+    # Query the assigned GPU's free VRAM before spawning, so we can warn if a
+    # foreign process is squatting on it.  Each subprocess gets its own CUDA
+    # context, fully reclaimed when the subprocess exits.
+    free_vram, total_vram = torch.cuda.mem_get_info(device=gpu_idx)
 
     if free_vram < 7e9:
         clog(
-            f"      [yellow]WARN[/yellow] Shank {shank_id}  →  only {free_vram/1e9:.1f} GiB VRAM free — "
-            f"another process may be using the GPU",
-            log, file_msg=f"    Shank {shank_id}: WARNING — only {free_vram/1e9:.1f} GiB free before sort",
+            f"      [yellow]WARN[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  "
+            f"only {free_vram/1e9:.1f} GiB VRAM free — another process may be using the GPU",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): WARNING — only {free_vram/1e9:.1f} GiB free before sort",
             level="warning",
         )
 
     clog(
-        f"      [cyan]RUN[/cyan]  Shank {shank_id}  →  {n_good} channels  "
+        f"      [cyan]RUN[/cyan]  Shank {shank_id} on GPU {gpu_idx}  →  {n_good} channels  "
         f"[dim](VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free)[/dim]",
-        log, file_msg=f"    Shank {shank_id}: starting Kilosort4 on {n_good} channels "
+        log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): starting Kilosort4 on {n_good} channels "
         f"(VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free)",
     )
 
-    try:
-        n_units = _run_sorter(shank_clean, ks_out, KS4_PARAMS)
+    result = _run_sorter_isolated(shank_clean, ks_out, KS4_PARAMS, gpu_idx)
+
+    if result["status"] == "oom":
+        retry_params = {**KS4_PARAMS, **KS4_OOM_RETRY_OVERRIDES}
+        retry_desc = ", ".join(f"{k}={v}" for k, v in KS4_OOM_RETRY_OVERRIDES.items())
         clog(
-            f"      [green]DONE[/green] Shank {shank_id}  →  [bold]{n_units} units[/bold]",
-            log, file_msg=f"    Shank {shank_id}: completed — {n_units} units",
+            f"      [yellow]OOM[/yellow]  Shank {shank_id} (GPU {gpu_idx})  →  retrying with {retry_desc} …",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): CUDA OOM in clustering — retrying with {retry_desc}",
+            level="warning",
+        )
+        result = _run_sorter_isolated(shank_clean, ks_out, retry_params, gpu_idx)
+
+    if result["status"] == "ok":
+        n_units = result["n_units"]
+        clog(
+            f"      [green]DONE[/green] Shank {shank_id} (GPU {gpu_idx})  →  [bold]{n_units} units[/bold]",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): completed — {n_units} units",
         )
         summary["status"] = "completed"
         summary["n_units"] = n_units
+    else:
+        err = result.get("error", "unknown error")
+        clog(
+            f"      [red]FAIL[/red] Shank {shank_id} (GPU {gpu_idx})  →  {err}",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): FAILED — {err}",
+            level="error",
+        )
+        if result.get("traceback"):
+            log.error("Full traceback:\n%s", result["traceback"])
+        summary["status"] = "failed"
+        summary["error"]  = err
 
-    except Exception as exc:
-        if _is_oom_error(exc):
-            clog(
-                f"      [yellow]OOM[/yellow]  Shank {shank_id}  →  retrying with batch_size=30000 …",
-                log, file_msg=f"    Shank {shank_id}: CUDA OOM — retrying with batch_size=30000",
-                level="warning",
-            )
-            _clear_gpu()
-            try:
-                n_units = _run_sorter(shank_clean, ks_out, {**KS4_PARAMS, "batch_size": 30000})
-                clog(
-                    f"      [green]DONE[/green] Shank {shank_id}  →  [bold]{n_units} units[/bold]  [dim](retry)[/dim]",
-                    log, file_msg=f"    Shank {shank_id}: completed on retry — {n_units} units",
-                )
-                summary["status"] = "completed"
-                summary["n_units"] = n_units
-            except Exception as exc2:
-                clog(
-                    f"      [red]FAIL[/red] Shank {shank_id}  →  {exc2}",
-                    log, file_msg=f"    Shank {shank_id}: FAILED on retry — {exc2}",
-                    level="error",
-                )
-                log.exception("Full traceback:")
-                summary["status"] = "failed"
-                summary["error"]  = str(exc2)
-        else:
-            clog(
-                f"      [red]FAIL[/red] Shank {shank_id}  →  {exc}",
-                log, file_msg=f"    Shank {shank_id}: FAILED — {exc}",
-                level="error",
-            )
-            log.exception("Full traceback:")
-            summary["status"] = "failed"
-            summary["error"]  = str(exc)
-
-    # Restore parallel I/O for the next shank's preprocessing steps
-    _clear_gpu()
-    si.set_global_job_kwargs(n_jobs=_N_IO_JOBS, chunk_duration="1s", progress_bar=True)
     return summary
 
 
@@ -392,18 +565,20 @@ def run_session(
     dry_run: bool,
     overwrite: bool,
     log: logging.Logger,
+    gpu_pool: GpuSlotPool,
 ) -> list[dict]:
     """
     Full pipeline for one recording session:
       1. Load the Open Ephys binary recording.
       2. Apply phase_shift correction.
       3. Detect bad channels per shank.
-      4. Sort each shank with Kilosort4.
+      4. Sort each shank with Kilosort4 (in parallel across `gpu_pool` slots).
       5. Write preprocessing_report.json.
 
     A session-level file lock (.sort.lock) prevents two script instances from
-    sorting the same session concurrently.  Concurrent sorts compete for GPU
-    VRAM and cause OOM during Kilosort4's clustering phase.
+    sorting the same session concurrently.  Concurrent script-level instances
+    on the same GPU set would compete for VRAM and cause OOM during clustering;
+    within a single instance, the GpuSlotPool serializes shanks per GPU.
     """
     session_name  = job["session_name"]
     record_node   = job["record_node_dir"]
@@ -421,7 +596,7 @@ def run_session(
             if Path(f"/proc/{existing_pid}").exists():
                 clog(
                     f"  [red]SKIP[/red] {session_name} already being sorted by "
-                    f"PID {existing_pid}.  Run only one instance per GPU.",
+                    f"PID {existing_pid}.  Run only one instance per GPU set.",
                     log, file_msg=f"  Session {session_name}: skipped — already running (PID {existing_pid})",
                     level="warning",
                 )
@@ -433,7 +608,7 @@ def run_session(
     lock_file.write_text(str(os.getpid()))
 
     try:
-        return _sort_session(job, session_out, dry_run, overwrite, log)
+        return _sort_session(job, session_out, dry_run, overwrite, log, gpu_pool)
     finally:
         lock_file.unlink(missing_ok=True)
 
@@ -444,6 +619,7 @@ def _sort_session(
     dry_run: bool,
     overwrite: bool,
     log: logging.Logger,
+    gpu_pool: GpuSlotPool,
 ) -> list[dict]:
     session_name  = job["session_name"]
     record_node   = job["record_node_dir"]
@@ -481,27 +657,43 @@ def _sort_session(
     bad_by_shank = detect_bad_channels_per_shank(rec_ps, log)
 
     # ── Sort each shank ───────────────────────────────────────────
+    # Shanks are dispatched to GPU slots from `gpu_pool`.  With one slot per
+    # GPU (default), all shanks of a session can run concurrently when
+    # multiple GPUs are present; on a single-GPU machine they serialize.
     shank_recs    = rec_ps.split_by("group")
     all_shank_ids = sorted(shank_recs.keys(), key=lambda x: int(x))
 
-    session_summaries = []
-    for shank_id in all_shank_ids:
-        bad_info  = bad_by_shank.get(
+    def _run_one_shank(shank_id) -> dict:
+        bad_info = bad_by_shank.get(
             str(shank_id),
             {"n_total": 96, "n_bad": 0, "method": "coherence+psd", "channels": {}},
         )
         shank_out = session_out / f"shank{shank_id}"
-        result = sort_shank(
-            shank_id=str(shank_id),
-            shank_rec=shank_recs[shank_id],
-            bad_info=bad_info,
-            output_dir=shank_out,
-            session_name=session_name,
-            dry_run=dry_run,
-            overwrite=overwrite,
-            log=log,
-        )
-        session_summaries.append(result)
+        gpu_idx = gpu_pool.acquire()
+        try:
+            return sort_shank(
+                shank_id=str(shank_id),
+                shank_rec=shank_recs[shank_id],
+                bad_info=bad_info,
+                output_dir=shank_out,
+                session_name=session_name,
+                dry_run=dry_run,
+                overwrite=overwrite,
+                log=log,
+                gpu_idx=gpu_idx,
+            )
+        finally:
+            gpu_pool.release(gpu_idx)
+
+    n_workers = min(len(all_shank_ids), gpu_pool.size)
+    session_summaries: list[dict] = []
+    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="shank") as exe:
+        futures = {exe.submit(_run_one_shank, sid): sid for sid in all_shank_ids}
+        for fut in as_completed(futures):
+            session_summaries.append(fut.result())
+
+    # Restore session-order ordering for the summary report
+    session_summaries.sort(key=lambda r: int(r["shank"]))
 
     # ── Write preprocessing report ────────────────────────────────
     report = {
@@ -629,10 +821,15 @@ def main():
         help="Re-sort shanks that already have a completed kilosort4/ output")
     parser.add_argument("--session", default=None, metavar="SESSION_NAME",
         help="Sort only this session folder (default: all sessions)")
+    parser.add_argument("--max-parallel", type=int, default=0, metavar="N",
+        help="Max shanks to sort concurrently.  Default 0 = auto (one slot per "
+             "detected GPU).  Set to 1 to force fully serial sorting; set higher "
+             "than the number of GPUs to oversubscribe a single big-VRAM card "
+             "(slots are round-robined across GPUs).")
     args = parser.parse_args()
 
-    # Parallel chunk I/O for preprocessing (bad channel detection, write_binary).
-    # sort_shank drops this to n_jobs=1 for the actual sort and restores it after.
+    # Parallel chunk I/O for parent-side preprocessing (bad channel detection,
+    # recording reads).  Each sort subprocess sets its own n_jobs=1 internally.
     si.set_global_job_kwargs(n_jobs=_N_IO_JOBS, chunk_duration="1s", progress_bar=True)
 
     if not torch.cuda.is_available():
@@ -644,9 +841,9 @@ def main():
         ))
         sys.exit(1)
 
-    gpu_name  = torch.cuda.get_device_name(0)
-    cuda_ver  = torch.version.cuda
-    free_vram, total_vram = torch.cuda.mem_get_info()
+    gpus = detect_gpus()
+    cuda_ver = torch.version.cuda
+    gpu_pool = build_gpu_pool(args.max_parallel)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file  = LOGS_DIR / f"run_kilosort4_{timestamp}.log"
@@ -665,11 +862,22 @@ def main():
     import spikeinterface
     from kilosort import __version__ as ks_ver
 
+    gpu_lines = "\n".join(
+        f"GPU {g['index']}: [cyan]{g['name']}[/cyan]  ·  "
+        f"VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free"
+        for g in gpus
+    )
+    pool_summary = (
+        f"{gpu_pool.size} concurrent shank slot(s) across "
+        f"{len(gpu_pool.gpu_indices)} GPU(s) "
+        f"[{', '.join(str(i) for i in gpu_pool.gpu_indices)}]"
+    )
     console.print(Panel(
         f"[bold white]Kilosort4 Spike Sorting Pipeline[/bold white]  ·  LUMS0013\n"
         f"NP2013 (4-shank, 384 ch)  ·  SpikeInterface {spikeinterface.__version__}  ·  Kilosort4 {ks_ver}\n"
-        f"GPU: [cyan]{gpu_name}[/cyan]  ·  CUDA {cuda_ver}  ·  "
-        f"VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free",
+        f"CUDA {cuda_ver}\n"
+        f"{gpu_lines}\n"
+        f"Parallelism: {pool_summary}",
         border_style="cyan",
         padding=(0, 2),
     ))
@@ -680,7 +888,10 @@ def main():
     log.info("=" * 78)
     log.info("Kilosort4 Pipeline  —  LUMS0013 NP2.0 (4-shank)")
     log.info(f"Mode    : {mode_tag}")
-    log.info(f"GPU     : {gpu_name}  |  CUDA {cuda_ver}  |  VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free")
+    log.info(f"CUDA    : {cuda_ver}")
+    for g in gpus:
+        log.info(f"GPU {g['index']}  : {g['name']} | VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free")
+    log.info(f"Pool    : {pool_summary}")
     log.info(f"Jobs    : {len(jobs)} session(s), {n_shanks_total} sort jobs")
     log.info(f"Log     : {log_file}")
     log.info("=" * 78)
@@ -700,7 +911,7 @@ def main():
         log.info(f"{'─' * 78}")
 
         try:
-            results = run_session(job, args.dry_run, args.overwrite, log)
+            results = run_session(job, args.dry_run, args.overwrite, log, gpu_pool)
             all_results.extend(results)
         except Exception as exc:
             console.print(f"  [bold red]SESSION FAILED:[/bold red] {exc}")

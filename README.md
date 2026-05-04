@@ -28,17 +28,40 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
 | Probe | NP2013 — Neuropixels 2.0 multishank, 4 shanks × 96 ch = 384 ch |
 | Sample rate | 30 kHz |
 | Acquisition | Open Ephys Binary (`.oebin` / `.dat`) |
-| GPU | NVIDIA GeForce RTX 3080 (10 GiB VRAM) |
+| GPU(s) | Any NVIDIA GPU with ≥10 GiB VRAM; auto-scales to multi-GPU |
+| Reference dev box | NVIDIA GeForce RTX 3080 (10 GiB VRAM) |
 | Conda env | `spikesort` |
 | SpikeInterface | 0.104.3 |
 | Kilosort4 | 4.1.7 |
 | PyTorch / CUDA | 2.11.0 / 13.0 |
 
-> **One GPU, one instance.** Running two copies of the script simultaneously
-> splits VRAM between them and causes CUDA out-of-memory during Kilosort4's
-> clustering phase.  Use `tmux` (see Quick start) to run a single background
-> session.  The script writes a per-session `.sort.lock` file and will refuse
-> to start a duplicate sort of the same session.
+### How the script scales across GPUs
+
+- **Auto-detection.** At startup the script enumerates all visible CUDA
+  devices.  Each shank's Kilosort4 sort runs in a freshly `spawn`-ed
+  subprocess pinned to one GPU via `CUDA_VISIBLE_DEVICES`, so the child sees
+  only that physical device as its `cuda:0`.
+- **Default parallelism = one shank per GPU.** Within a session, shanks are
+  dispatched to a thread-safe `GpuSlotPool` so multiple shanks can sort
+  concurrently when multiple GPUs are present.  On a single-GPU machine the
+  4 shanks of a session sort serially (one slot in the pool).  On a 4-GPU
+  machine all 4 shanks of a session sort in parallel.
+- **Big single-GPU cards.** A 24 GiB / 48 GiB / 80 GiB GPU can comfortably fit
+  multiple concurrent shanks.  Pass `--max-parallel N` to oversubscribe a
+  single GPU (slots are round-robined across whatever GPUs are present).
+  Each Kilosort4 sort needs ~7–8 GiB peak; budget ~10 GiB headroom per slot.
+- **Quality is not preemptively reduced on big GPUs.** First-attempt
+  parameters always use Kilosort4's recommended quality defaults
+  (`cluster_downsampling=20`, `max_cluster_subset=25000`).  The OOM-retry
+  path with reduced clustering landmarks only fires on small-VRAM cards
+  that actually OOM.
+
+> **One instance per GPU set.** Running two copies of the script
+> simultaneously on the same GPU(s) splits VRAM and causes CUDA OOM during
+> clustering.  The script writes a per-session `.sort.lock` file and will
+> refuse to start a duplicate sort.  If you have several GPUs, you can split
+> them between two parallel script instances by setting
+> `CUDA_VISIBLE_DEVICES` differently per instance.
 
 ---
 
@@ -142,6 +165,9 @@ conda run -n spikesort python 01_run_kilosort4.py \
 
 # Re-sort shanks that already have completed output (e.g. after tuning KS4_PARAMS)
 conda run -n spikesort python 01_run_kilosort4.py --overwrite
+
+# Force a specific concurrency (e.g. on a 24+ GiB single GPU, run 2 shanks at once)
+conda run -n spikesort python 01_run_kilosort4.py --max-parallel 2
 ```
 
 **Flags:**
@@ -151,6 +177,7 @@ conda run -n spikesort python 01_run_kilosort4.py --overwrite
 | `--dry-run` | Load data, apply preprocessing, detect bad channels, then stop.  No Kilosort4 launched. |
 | `--session NAME` | Process only the named session folder (exact folder name). |
 | `--overwrite` | Re-sort shanks that already have a completed `kilosort4/` output folder.  Without this flag, already-sorted shanks are skipped. |
+| `--max-parallel N` | Number of concurrent shank sorts.  Default `0` = auto (one slot per detected GPU).  Use `1` to force serial.  Set higher than `#GPUs` to oversubscribe a big-VRAM card; slots are round-robined across whatever GPUs are present. |
 
 **Normal behaviour without `--overwrite`:** shanks whose `kilosort4/sorter_output/spike_times.npy`
 exists are printed as `SKIPPED` and left untouched.  Shanks that previously
@@ -225,8 +252,14 @@ Configured in `KS4_PARAMS` at the top of `01_run_kilosort4.py`:
 | `do_CAR` | `True` | CAR computed within each 96-ch shank (coherent reference) |
 | `Th_universal` | `9` | Detection threshold for universal templates |
 | `Th_learned` | `8` | Detection threshold for data-driven templates |
-| `batch_size` | `60000` | 2 s per GPU batch at 30 kHz.  Reduce to `30000` if out-of-memory. |
+| `batch_size` | `60000` | 2 s per GPU batch at 30 kHz (preprocessing/spike-detection).  Has no effect on the clustering-phase OOM seen on this GPU. |
 | `delete_recording_dat` | `True` | Removes the ~75 GB/shank temp binary after sorting |
+
+**On CUDA OOM the script auto-retries with reduced clustering landmarks**
+(`cluster_downsampling=40`, `max_cluster_subset=10000`) — these are defined as
+`KS4_OOM_RETRY_OVERRIDES` in the script.  Together they roughly halve peak
+clustering VRAM at a small accuracy cost.  See the troubleshooting section
+below for background.
 
 ---
 
@@ -262,15 +295,25 @@ conda run -n spikesort phy template-gui \
 
 ---
 
-## Typical run times (RTX 3080, ~4 h recordings)
+## Typical run times (~4 h recordings, 4 shanks/session)
 
-| Step | Time per session |
+| Step | Time |
 |---|---|
 | Phase shift (lazy, no I/O) | < 1 s |
-| Bad channel detection × 4 shanks | ~2 min |
+| Bad channel detection × 4 shanks | ~2 min / session |
 | Kilosort4 per shank (~90 ch, 4 h recording) | ~1–4 h |
-| **Total per session** | **~5–16 h** |
-| **All 3 sessions** | **~15–50 h** |
+
+Scaling with GPU count (one shank per GPU by default):
+
+| GPUs available | Session wall-time | All 3 sessions |
+|---|---|---|
+| 1 (e.g. RTX 3080 10 GiB) | ~5–16 h (shanks serial) | ~15–50 h |
+| 2 | ~3–8 h (2 shanks parallel) | ~9–25 h |
+| 4 (e.g. workstation) | ~1–4 h (all 4 shanks parallel) | ~3–12 h |
+
+Big single-GPU cards (≥24 GiB) can additionally use `--max-parallel 2` (or
+higher) to oversubscribe one GPU; budget ~10 GiB headroom per concurrent
+shank.
 
 ---
 
@@ -278,25 +321,56 @@ conda run -n spikesort phy template-gui \
 
 ### `CUDA out of memory` during clustering / `FAIL Shank N`
 
-The most common cause is **two script instances running simultaneously** for the
-same session.  Each sort uses ~6–7 GiB of the RTX 3080's 10 GiB VRAM; two
-concurrent sorts exceed VRAM during Kilosort4's clustering phase.
+There are two distinct OOM modes; the script handles both.  On GPUs with
+≥16 GiB VRAM neither mode normally triggers.
 
-Check for duplicate processes:
+**1. Two script instances on the same GPU set.** Each sort uses ~7–8 GiB
+peak; two concurrent sorts on a 10 GiB card exceed VRAM during clustering.
+The script writes a `.sort.lock` per session and refuses to start a duplicate.
+Check for duplicates:
 
 ```bash
 ps aux | grep 01_run_kilosort4
 ```
 
-Kill any duplicate and re-run with `--overwrite` to restart the interrupted shank:
+Kill the duplicate and re-run with `--overwrite`:
 
 ```bash
 kill <duplicate-pid>
 conda run -n spikesort python 01_run_kilosort4.py --overwrite
 ```
 
-The script now writes a `.sort.lock` file per session and will print a `SKIP`
-warning instead of starting a duplicate sort.
+If you have multiple GPUs and want to run two pipeline instances in parallel,
+split the GPUs between them with `CUDA_VISIBLE_DEVICES`, e.g.
+`CUDA_VISIBLE_DEVICES=0,1 python 01_run_kilosort4.py --session A` and
+`CUDA_VISIBLE_DEVICES=2,3 python 01_run_kilosort4.py --session B`.
+
+**2. Clustering OOM on a single 10 GiB card.** Long recordings with many
+detected spikes (~5M+ per shank) can exhaust VRAM inside Kilosort4's
+clustering phase (`kmeans_plusplus` / `assign_iclust`).  Two design choices
+mitigate this:
+
+- **Per-shank subprocess isolation.** Each shank's sort runs in a freshly
+  `spawn`-ed Python subprocess pinned to one GPU via `CUDA_VISIBLE_DEVICES`.
+  When the subprocess exits, its CUDA context (and any fragmentation) is
+  fully reclaimed, so the next shank on that GPU starts with the maximum
+  possible VRAM.  This eliminates the "later shanks OOM more than earlier
+  shanks" pattern caused by fragmentation accumulation within one process.
+- **OOM-targeted retry, only on demand.** First-attempt sorts always use
+  Kilosort4's recommended quality defaults (`cluster_downsampling=20`,
+  `max_cluster_subset=25000`).  Only on a real CUDA OOM does the script
+  retry the same shank in a fresh subprocess on the same GPU with
+  `cluster_downsampling=40` and `max_cluster_subset=10000` (defined as
+  `KS4_OOM_RETRY_OVERRIDES` at the top of `01_run_kilosort4.py`).  These
+  parameters control how many spikes are used as clustering landmarks;
+  reducing them is the only thing that reliably shrinks the peak clustering
+  allocation.  `batch_size` is **not** retried because it only affects
+  preprocessing/spike detection, not clustering.  On any GPU big enough to
+  fit a sort at quality defaults, this retry path never fires.
+
+If a shank still OOMs after the automatic retry on a small card, raise
+`cluster_downsampling` further (60–100) or lower `max_cluster_subset` (5000).
+Both live in `01_run_kilosort4.py`.
 
 ---
 
