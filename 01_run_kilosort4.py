@@ -9,12 +9,45 @@ Preprocessing applied before Kilosort4:
 
 Kilosort4 handles internally: high-pass filter, CAR, whitening, drift correction.
 
-GPU isolation:
+GPU isolation and parallelism:
   Each shank's Kilosort4 sort runs in a freshly-spawned subprocess so the CUDA
   context (and therefore all GPU allocations) is destroyed when the shank
   finishes.  This prevents memory fragmentation from accumulating across shanks
   on the 10 GiB RTX 3080, which was the cause of intermittent CUDA OOMs in
   Kilosort4's clustering phase (`kmeans_plusplus` / `assign_iclust`).
+
+  Auto parallelism is VRAM-aware:
+    - total VRAM across all visible GPUs ≥ 16 GiB
+        → one concurrent slot per GPU (parallel across GPUs)
+    - total VRAM < 16 GiB
+        → single slot pinned to the GPU with the most free VRAM
+          (all shanks of a session sort fully serially)
+  `--max-parallel N` (any N > 0) overrides the small-GPU safety policy.
+
+Quality:
+  Quality-defining clustering parameters (cluster_downsampling,
+  max_cluster_subset) are NEVER reduced pre-emptively.  Every first attempt
+  on every GPU runs at Kilosort4's recommended quality defaults.  Only on
+  a real CUDA OOM does a multi-tier reactive retry (see
+  KS4_OOM_RETRY_TIERS) apply progressively lower clustering landmarks.
+
+Deferred OOM retry — three layers:
+  Layer 1 (in-attempt tier walk).  Inside a single sort_shank call, an
+    OOM walks KS4_OOM_RETRY_TIERS, retrying the same shank in a fresh
+    subprocess on the same GPU with progressively reduced clustering
+    landmarks.
+  Layer 2 (within-session serial retry).  If layer 1 still OOMs in the
+    parallel pass, the shank is marked `oom_deferred`.  After the
+    session's ThreadPoolExecutor joins, a serial retry runs on whichever
+    pool slot is free, with full per-GPU VRAM (no peer contention).
+  Layer 3 (cross-session retry).  If layer 2 also OOMs, the shank stays
+    `oom_deferred`.  After every other shank in the entire run has
+    finished, `cross_session_oom_retry()` polls for free VRAM, picks the
+    GPU with the most free memory, and retries each remaining shank one
+    last time with `final_attempt=True` (so the loop terminates).
+  The script always continues to the next session/shank and never exits
+  early because of a CUDA OOM; only OOMs that persist through all three
+  layers appear as `failed` in the final summary.
 
 Output layout:
   {OUTPUT_ROOT}/
@@ -53,6 +86,7 @@ import pickle
 import queue as _queue
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -82,11 +116,26 @@ LOGS_DIR      = OUTPUT_ROOT / "logs"
 # available for the clustering phase.
 _N_IO_JOBS = min(8, os.cpu_count() or 4)
 
+# Total-VRAM threshold (sum across all visible CUDA devices) below which the
+# pipeline forces *fully serial* shank sorting in --max-parallel auto mode.
+# Two motivations:
+#   1. Concurrent shanks on a small individual card (≤10 GiB) would split
+#      VRAM and OOM during clustering.  Running shanks one-at-a-time keeps
+#      the full per-GPU VRAM available to each Kilosort4 sort.
+#   2. On multi-small-GPU rigs (e.g. 2× 8 GiB = 16 GiB total), each
+#      individual GPU still cannot fit a sort at quality defaults; even
+#      though the SlotPool would normally allocate one slot per GPU, here
+#      we serialize everything onto the GPU with the most free VRAM.
+# Quality is never reduced pre-emptively — clustering parameters stay at
+# Kilosort4's recommended defaults regardless of VRAM size.
+SMALL_GPU_TOTAL_VRAM_GIB = 16.0
+
 # Quality-first KS4 parameters.  cluster_downsampling and max_cluster_subset
-# are intentionally NOT set here so that Kilosort4's own defaults apply on the
-# first attempt (cluster_downsampling=20, max_cluster_subset=25000).  Those
-# defaults are KS4's recommended quality setting; lowering quality only
-# happens reactively in the OOM-retry path below.
+# are intentionally NOT set here so that Kilosort4's own defaults apply on
+# every first attempt (cluster_downsampling=20, max_cluster_subset=25000) —
+# regardless of GPU size.  These defaults are KS4's recommended quality
+# setting; lowering them sacrifices unit-isolation quality and therefore
+# happens *only* reactively, after a real CUDA OOM, never pre-emptively.
 KS4_PARAMS = {
     "torch_device":    "cuda",
     "nblocks":         5,      # non-rigid drift (5 depth segments; 1=rigid, 0=none)
@@ -101,20 +150,23 @@ KS4_PARAMS = {
     "skip_kilosort_preprocessing": False,
 }
 
-# OOM-retry overrides applied only if the first attempt raises a CUDA OOM.
-# Targets Kilosort4's clustering phase (`kmeans_plusplus` / `assign_iclust`),
-# which is where every OOM observed on the RTX 3080 has actually occurred —
-# `batch_size` reduction does NOT help, since it only sizes preprocessing /
-# spike-detection batches.  `cluster_downsampling=40` doubles the inverse
-# fraction of spikes used as clustering landmarks (default 20); the KS4 docs
-# note 5–20 is the typical quality range.  `max_cluster_subset=10000` caps the
-# per-center landmark spike count (default 25000).  Together these roughly
-# halve peak clustering VRAM at a modest accuracy cost.  On GPUs ≥16 GiB this
-# retry path normally never fires.
-KS4_OOM_RETRY_OVERRIDES = {
-    "cluster_downsampling": 40,
-    "max_cluster_subset":   10000,
-}
+# OOM-retry tiers, applied in order *only after* a real CUDA OOM in the
+# previous attempt.  Targets Kilosort4's clustering phase
+# (`kmeans_plusplus` / `assign_iclust`), which is where every observed OOM
+# has actually occurred — `batch_size` reduction does NOT help, since it
+# only sizes preprocessing / spike-detection batches.  `cluster_downsampling`
+# is the inverse fraction of spikes used as clustering landmarks (KS4
+# default 20; docs note 5–20 is the typical quality range).
+# `max_cluster_subset` caps the per-center landmark spike count (default
+# 25000).  Each tier roughly halves the previous tier's peak clustering
+# VRAM at an additional modest accuracy cost.  These tiers only fire on
+# small-VRAM cards that actually OOM at quality defaults; on big GPUs the
+# first attempt always succeeds and clustering quality is never reduced.
+KS4_OOM_RETRY_TIERS = [
+    {"cluster_downsampling": 40,  "max_cluster_subset": 10000},
+    {"cluster_downsampling": 80,  "max_cluster_subset":  5000},
+    {"cluster_downsampling": 160, "max_cluster_subset":  2500},
+]
 
 
 console = Console()
@@ -205,27 +257,179 @@ class GpuSlotPool:
             self._cv.notify()
 
 
-def build_gpu_pool(max_parallel: int) -> GpuSlotPool:
+def build_gpu_pool(max_parallel: int) -> tuple["GpuSlotPool", str]:
     """Construct a GpuSlotPool sized to the available GPUs.
 
-    max_parallel = 0 → auto: one slot per detected GPU.
-    max_parallel > 0 → override: that many slots, round-robined across GPUs
-                                  (oversubscribes a GPU if max_parallel > #GPUs).
+    max_parallel = 0 → auto:
+        - If total VRAM across all visible GPUs ≥ SMALL_GPU_TOTAL_VRAM_GIB,
+          allocate one slot per detected GPU (parallel across GPUs).
+        - Else (small total VRAM): force a single slot, pinned to the GPU
+          with the most free VRAM, so all shanks sort fully serially.
+    max_parallel > 0 → user override: that many slots, round-robined across
+        GPUs (oversubscribes a GPU if max_parallel > #GPUs).  No VRAM
+        safety check — the user has explicitly opted in.
+
+    Returns the pool and a short human-readable note describing the policy
+    choice (used in the startup banner / log).
     """
     n_gpus = torch.cuda.device_count()
     if n_gpus == 0:
         raise RuntimeError("No CUDA devices available")
-    if max_parallel <= 0:
-        slots = list(range(n_gpus))
-    else:
+
+    if max_parallel > 0:
         slots = [i % n_gpus for i in range(max_parallel)]
-    return GpuSlotPool(slots)
+        note = f"user override: --max-parallel {max_parallel}"
+        return GpuSlotPool(slots), note
+
+    devices = detect_gpus()
+    total_vram_gib = sum(d["total_gib"] for d in devices)
+
+    if total_vram_gib < SMALL_GPU_TOTAL_VRAM_GIB:
+        # Pin the single slot to the GPU with the most free VRAM.
+        best = max(devices, key=lambda d: d["free_gib"])
+        slots = [best["index"]]
+        note = (
+            f"auto (small-GPU policy): total VRAM {total_vram_gib:.1f} GiB "
+            f"< {SMALL_GPU_TOTAL_VRAM_GIB:.0f} GiB threshold → forcing serial "
+            f"sort on GPU {best['index']}"
+        )
+    else:
+        slots = list(range(n_gpus))
+        note = (
+            f"auto: total VRAM {total_vram_gib:.1f} GiB "
+            f"≥ {SMALL_GPU_TOTAL_VRAM_GIB:.0f} GiB threshold → one slot per GPU"
+        )
+    return GpuSlotPool(slots), note
 
 
 # Serializes Process.start() across threads so that the per-spawn manipulation
 # of CUDA_VISIBLE_DEVICES (which the spawn_target inherits at fork time) is
 # atomic w.r.t. other threads launching their own subprocesses.
 _SPAWN_LOCK = threading.Lock()
+
+
+def _pick_gpu_with_most_free_vram() -> tuple[int, float, float]:
+    """Return (gpu_idx, free_gib, total_gib) for the GPU with the most free VRAM."""
+    best_idx, best_free, best_total = 0, -1.0, 0.0
+    for i in range(torch.cuda.device_count()):
+        free, total = torch.cuda.mem_get_info(device=i)
+        if free / 1e9 > best_free:
+            best_idx, best_free, best_total = i, free / 1e9, total / 1e9
+    return best_idx, best_free, best_total
+
+
+def wait_for_vram(
+    gpu_idx: int,
+    min_free_gib: float,
+    log: logging.Logger,
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 15.0,
+) -> float:
+    """Poll until GPU `gpu_idx` reports at least `min_free_gib` GiB free, or timeout.
+
+    Returns the free VRAM (GiB) at exit.  Logs each poll attempt.  Used by the
+    cross-session deferred-OOM retry pass to make sure we retry only once
+    transient VRAM holders (driver scratch, lingering CUDA contexts, foreign
+    processes) have released as much memory as they will release.
+    """
+    deadline = time.monotonic() + timeout_s
+    last_logged = -1.0
+    while True:
+        free_b, total_b = torch.cuda.mem_get_info(device=gpu_idx)
+        free_gib = free_b / 1e9
+        if free_gib >= min_free_gib:
+            return free_gib
+        if time.monotonic() >= deadline:
+            log.warning(
+                f"  VRAM wait timeout on GPU {gpu_idx}: {free_gib:.1f} GiB free "
+                f"(needed {min_free_gib:.1f} GiB); proceeding anyway"
+            )
+            return free_gib
+        # Log only when free VRAM changes meaningfully, to keep the log readable.
+        if abs(free_gib - last_logged) >= 0.1:
+            log.info(
+                f"  Waiting for VRAM on GPU {gpu_idx}: {free_gib:.1f} GiB free, "
+                f"need {min_free_gib:.1f} GiB; sleeping {poll_interval_s:.0f}s"
+            )
+            last_logged = free_gib
+        time.sleep(poll_interval_s)
+
+
+def cross_session_oom_retry(
+    all_results: list[dict],
+    log: logging.Logger,
+) -> None:
+    """Final retry pass for shanks that stayed `oom_deferred` after their
+    own session's serial retry.
+
+    By the time this runs, every other shank in the entire run has finished,
+    every sort subprocess has exited, and the GPU(s) are at maximum-possible
+    free VRAM.  Each deferred shank is retried in turn on the GPU with the
+    most free VRAM, with a short polling wait first to let any tail-end
+    driver allocations settle.  `final_attempt=True` is passed so that a
+    persistent OOM here is finally recorded as `failed` rather than deferred
+    again — this guarantees the retry pass terminates.
+
+    `all_results` is mutated in place: deferred entries are replaced with the
+    new outcome (`completed` or `failed`).
+    """
+    deferred_idx = [
+        i for i, r in enumerate(all_results)
+        if r.get("status") == "oom_deferred" and r.get("_retry_ctx")
+    ]
+    if not deferred_idx:
+        return
+
+    console.print()
+    console.rule("[bold yellow]Cross-session OOM retry pass[/bold yellow]")
+    log.info("")
+    log.info("─" * 78)
+    log.info(f"Cross-session OOM retry pass — {len(deferred_idx)} shank(s) still deferred")
+    log.info("─" * 78)
+
+    # Threshold: ask for ≥ 95% of the highest-VRAM GPU.  This is best-effort
+    # — wait_for_vram() returns whatever is available after `timeout_s`
+    # regardless, so a stubbornly held foreign process won't block forever.
+    _, _, max_total_gib = _pick_gpu_with_most_free_vram()
+    min_free_target = 0.95 * max_total_gib
+
+    for n, idx in enumerate(deferred_idx, start=1):
+        r   = all_results[idx]
+        ctx = r["_retry_ctx"]
+        sid = r["shank"]
+        sname_short = r["session_name"].replace("LUMS0013_luminose_hf_goNogo_", "")
+
+        gpu_idx, free_gib, total_gib = _pick_gpu_with_most_free_vram()
+        clog(
+            f"  [cyan]Retry {n}/{len(deferred_idx)}[/cyan]  ·  "
+            f"{sname_short} / shank {sid}  →  picked GPU {gpu_idx} "
+            f"[dim]({free_gib:.1f}/{total_gib:.1f} GiB free)[/dim]",
+            log,
+            file_msg=f"  Retry {n}/{len(deferred_idx)}: {r['session_name']} / shank {sid} "
+            f"on GPU {gpu_idx} ({free_gib:.1f}/{total_gib:.1f} GiB free)",
+        )
+        free_gib = wait_for_vram(gpu_idx, min_free_target, log)
+        clog(
+            f"    [dim]VRAM ready: {free_gib:.1f} GiB free on GPU {gpu_idx}[/dim]",
+            log, file_msg=f"  VRAM ready: {free_gib:.1f} GiB free on GPU {gpu_idx}",
+        )
+
+        new_summary = sort_shank(
+            shank_id=sid,
+            shank_rec=ctx["shank_rec"],
+            bad_info=ctx["bad_info"],
+            output_dir=ctx["output_dir"],
+            session_name=ctx["session_name"],
+            dry_run=ctx["dry_run"],
+            overwrite=True,
+            log=log,
+            gpu_idx=gpu_idx,
+            final_attempt=True,
+        )
+        # Don't carry the retry context past this point: it pins recording
+        # references and we're done with them.
+        new_summary.pop("_retry_ctx", None)
+        all_results[idx] = new_summary
 
 
 # ── Session / stream discovery ─────────────────────────────────────────────────
@@ -440,6 +644,7 @@ def sort_shank(
     overwrite: bool,
     log: logging.Logger,
     gpu_idx: int,
+    final_attempt: bool = False,
 ) -> dict:
     """
     Sort one shank with Kilosort4 on the GPU specified by `gpu_idx`:
@@ -448,8 +653,16 @@ def sort_shank(
       3. Write bad_channels.json.
       4. Log available VRAM on the assigned GPU, then run Kilosort4 in an
          isolated subprocess pinned to that GPU via CUDA_VISIBLE_DEVICES.
-         On CUDA OOM, retry once on the same GPU with reduced clustering
-         landmarks (cluster_downsampling / max_cluster_subset).
+         On CUDA OOM, retry on the same GPU walking through KS4_OOM_RETRY_TIERS.
+
+    If every retry tier still OOMs:
+      - `final_attempt=False` (default — first / parallel pass): mark the
+        shank `oom_deferred` so the session-level second pass can retry it
+        serially, once parallel siblings have released their VRAM.
+      - `final_attempt=True` (second / serial pass): mark `failed`.  No
+        further retries; the script logs the failure and continues.
+    Non-OOM exceptions are always recorded as `failed` immediately
+    regardless of `final_attempt`.
     """
     ks_out   = output_dir / "kilosort4"
     bad_json = output_dir / "bad_channels.json"
@@ -525,12 +738,22 @@ def sort_shank(
 
     result = _run_sorter_isolated(shank_clean, ks_out, KS4_PARAMS, gpu_idx)
 
-    if result["status"] == "oom":
-        retry_params = {**KS4_PARAMS, **KS4_OOM_RETRY_OVERRIDES}
-        retry_desc = ", ".join(f"{k}={v}" for k, v in KS4_OOM_RETRY_OVERRIDES.items())
+    # Reactive OOM retry tiers — each successive tier reduces clustering
+    # landmark counts further, applied only if the previous attempt actually
+    # OOMed (never pre-emptively).  Quality defaults are tried first; tiers
+    # 1..N progressively lower max peak clustering VRAM at a small accuracy
+    # cost on each step, and only fire on cards that genuinely cannot fit
+    # the prior settings.
+    for tier_idx, overrides in enumerate(KS4_OOM_RETRY_TIERS, start=1):
+        if result["status"] != "oom":
+            break
+        retry_params = {**KS4_PARAMS, **overrides}
+        retry_desc = ", ".join(f"{k}={v}" for k, v in overrides.items())
         clog(
-            f"      [yellow]OOM[/yellow]  Shank {shank_id} (GPU {gpu_idx})  →  retrying with {retry_desc} …",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): CUDA OOM in clustering — retrying with {retry_desc}",
+            f"      [yellow]OOM[/yellow]  Shank {shank_id} (GPU {gpu_idx})  →  "
+            f"retry tier {tier_idx}/{len(KS4_OOM_RETRY_TIERS)} with {retry_desc} …",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): CUDA OOM in clustering — "
+            f"retry tier {tier_idx}/{len(KS4_OOM_RETRY_TIERS)} with {retry_desc}",
             level="warning",
         )
         result = _run_sorter_isolated(shank_clean, ks_out, retry_params, gpu_idx)
@@ -543,6 +766,36 @@ def sort_shank(
         )
         summary["status"] = "completed"
         summary["n_units"] = n_units
+    elif result["status"] == "oom" and not final_attempt:
+        # All OOM retry tiers exhausted in this attempt, but other parts
+        # of the run (parallel siblings, the parent CUDA context, future
+        # sessions, etc.) may still be holding VRAM elsewhere on the GPU
+        # set.  Defer the shank — first to a session-level serial retry,
+        # then if still failing to a global cross-session retry pass
+        # after every other shank in the run has finished and the GPU is
+        # at maximum-possible free VRAM.
+        err = result.get("error", "OOM after all retry tiers")
+        clog(
+            f"      [yellow]DEFER[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  "
+            f"OOM after all tiers; deferred for retry once VRAM is available",
+            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): DEFERRED — OOM after all tiers, "
+            f"queued for retry once VRAM is available",
+            level="warning",
+        )
+        if result.get("traceback"):
+            log.warning("Full traceback (deferred):\n%s", result["traceback"])
+        summary["status"] = "oom_deferred"
+        summary["error"]  = err
+        # Stash everything needed to retry without re-loading the session.
+        # The shank_rec object is lazy (no copy of the underlying ~50 GB
+        # binary), so keeping the reference is cheap.
+        summary["_retry_ctx"] = {
+            "shank_rec":    shank_rec,
+            "bad_info":     bad_info,
+            "output_dir":   output_dir,
+            "session_name": session_name,
+            "dry_run":      dry_run,
+        }
     else:
         err = result.get("error", "unknown error")
         clog(
@@ -692,6 +945,61 @@ def _sort_session(
         for fut in as_completed(futures):
             session_summaries.append(fut.result())
 
+    # ── Within-session deferred OOM retry pass ────────────────────
+    # Any shank that exhausted all KS4_OOM_RETRY_TIERS during the parallel
+    # pass is now retried serially (one-at-a-time, with the ThreadPoolExecutor
+    # already joined so all GPU slots are released).  Each retry therefore
+    # runs with the full per-GPU VRAM available — no contention from peer
+    # shanks.  `final_attempt=False`: if this retry *also* OOMs through every
+    # tier, the shank stays `oom_deferred` and gets one more chance in the
+    # cross-session retry pass at the very end of `main()`, where the rest
+    # of the run is fully idle and free VRAM is at its absolute maximum.
+    deferred = [r for r in session_summaries if r.get("status") == "oom_deferred"]
+    if deferred:
+        deferred_ids = ", ".join(r["shank"] for r in deferred)
+        clog(
+            f"    [yellow]Deferred retry:[/yellow] {len(deferred)} shank(s) "
+            f"[{deferred_ids}] OOMed in parallel pass — retrying serially with "
+            f"full per-GPU VRAM …",
+            log,
+            file_msg=f"  Deferred retry: {len(deferred)} OOM shank(s) [{deferred_ids}] "
+            f"— retrying serially with full per-GPU VRAM",
+        )
+        for r in deferred:
+            sid_str = r["shank"]
+            sid = next(s for s in all_shank_ids if str(s) == sid_str)
+            bad_info = bad_by_shank.get(
+                sid_str,
+                {"n_total": 96, "n_bad": 0, "method": "coherence+psd", "channels": {}},
+            )
+            shank_out = session_out / f"shank{sid}"
+            gpu_idx = gpu_pool.acquire()
+            try:
+                # Pass overwrite=True because the deferred shank's output
+                # folder contains an incomplete sort from the failed parallel
+                # attempt; without this _sort_complete() would still report
+                # False (no spike_times.npy) but a leftover folder would
+                # block run_sorter.  The KS4 wrapper handles the cleanup
+                # via remove_existing_folder=True (set in the spawn target).
+                new_summary = sort_shank(
+                    shank_id=sid_str,
+                    shank_rec=shank_recs[sid],
+                    bad_info=bad_info,
+                    output_dir=shank_out,
+                    session_name=session_name,
+                    dry_run=dry_run,
+                    overwrite=True,
+                    log=log,
+                    gpu_idx=gpu_idx,
+                    final_attempt=False,
+                )
+            finally:
+                gpu_pool.release(gpu_idx)
+            for i, s in enumerate(session_summaries):
+                if s["shank"] == sid_str:
+                    session_summaries[i] = new_summary
+                    break
+
     # Restore session-order ordering for the summary report
     session_summaries.sort(key=lambda r: int(r["shank"]))
 
@@ -739,6 +1047,9 @@ def print_summary(all_results: list[dict], log: logging.Logger) -> None:
         "skipped_existing":        ("[yellow]  SKIPPED[/yellow]",             "SKIPPED (exists)"),
         "skipped_too_few_channels":("[red]  TOO FEW CH[/red]",               "SKIPPED (too few ch)"),
         "failed":                  ("[bold red]  FAILED[/bold red]",          "FAILED"),
+        # Defensive: oom_deferred should be replaced by 'completed' or
+        # 'failed' before the summary is printed; if it isn't, surface it.
+        "oom_deferred":            ("[bold red]  OOM (deferred)[/bold red]", "OOM (deferred)"),
     }
 
     table = Table(
@@ -843,7 +1154,7 @@ def main():
 
     gpus = detect_gpus()
     cuda_ver = torch.version.cuda
-    gpu_pool = build_gpu_pool(args.max_parallel)
+    gpu_pool, pool_policy_note = build_gpu_pool(args.max_parallel)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file  = LOGS_DIR / f"run_kilosort4_{timestamp}.log"
@@ -877,7 +1188,8 @@ def main():
         f"NP2013 (4-shank, 384 ch)  ·  SpikeInterface {spikeinterface.__version__}  ·  Kilosort4 {ks_ver}\n"
         f"CUDA {cuda_ver}\n"
         f"{gpu_lines}\n"
-        f"Parallelism: {pool_summary}",
+        f"Parallelism: {pool_summary}\n"
+        f"[dim]{pool_policy_note}[/dim]",
         border_style="cyan",
         padding=(0, 2),
     ))
@@ -892,6 +1204,7 @@ def main():
     for g in gpus:
         log.info(f"GPU {g['index']}  : {g['name']} | VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free")
     log.info(f"Pool    : {pool_summary}")
+    log.info(f"Policy  : {pool_policy_note}")
     log.info(f"Jobs    : {len(jobs)} session(s), {n_shanks_total} sort jobs")
     log.info(f"Log     : {log_file}")
     log.info("=" * 78)
@@ -916,6 +1229,17 @@ def main():
         except Exception as exc:
             console.print(f"  [bold red]SESSION FAILED:[/bold red] {exc}")
             log.exception(f"Session {job['session_name']} failed with unhandled exception")
+
+    # Final cross-session OOM retry pass: every other shank in the run is
+    # now done, every sort subprocess has exited, and free VRAM is at its
+    # absolute maximum.  Any shank still marked `oom_deferred` gets one
+    # last serial attempt on whichever GPU has the most free VRAM.
+    cross_session_oom_retry(all_results, log)
+
+    # Drop transient retry contexts (still present on entries that never
+    # OOMed but had their _retry_ctx set, or in case some path missed it).
+    for r in all_results:
+        r.pop("_retry_ctx", None)
 
     console.print()
     console.rule("[bold]Done[/bold]")
