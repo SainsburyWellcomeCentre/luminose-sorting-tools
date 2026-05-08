@@ -58,12 +58,13 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
   single GPU (slots are round-robined across whatever GPUs are present);
   this user override bypasses the small-GPU policy.  Each Kilosort4 sort
   needs ~7–8 GiB peak; budget ~10 GiB headroom per slot.
-- **Quality is never reduced pre-emptively, on any GPU size.** First-attempt
-  parameters always use Kilosort4's recommended quality defaults
+- **Quality is never reduced — pre-emptively or reactively, on any GPU size.**
+  Every attempt uses Kilosort4's recommended quality defaults
   (`cluster_downsampling=20`, `max_cluster_subset=25000`) — even on a 10 GiB
-  card.  The reactive OOM-retry tiers (see `KS4_OOM_RETRY_TIERS`) only
-  fire after a real CUDA OOM, so unit-isolation quality is preserved on
-  every shank that fits at quality defaults.
+  card, and even after a CUDA OOM.  When a shank OOMs, it is **deferred**
+  for retry once VRAM is free (within-session serial retry, then a final
+  cross-session retry); see the **Clustering OOM** section in
+  Troubleshooting for the full two-layer mechanism.
 
 > **One instance per GPU set.** Running two copies of the script
 > simultaneously on the same GPU(s) splits VRAM and causes CUDA OOM during
@@ -316,25 +317,20 @@ Configured in `KS4_PARAMS` at the top of `01_run_kilosort4.py`:
 | `Th_universal` | `9` | Detection threshold for universal templates |
 | `Th_learned` | `8` | Detection threshold for data-driven templates |
 | `batch_size` | `60000` | 2 s per GPU batch at 30 kHz (preprocessing/spike-detection).  Has no effect on the clustering-phase OOM seen on this GPU. |
+| `clear_cache` | `True` | Flushes the GPU cache between batches to limit fragmentation |
+| `save_extra_vars` | `False` | Skip the optional debug arrays in the sorter output |
+| `use_binary_file` | `True` | Write KS4's preprocessed binary to disk (so subprocess restarts can resume cleanly) |
+| `skip_kilosort_preprocessing` | `False` | Let KS4 do its internal HP filter / CAR / whitening / drift correction (we apply only `phase_shift` + bad-channel removal upstream) |
 | `delete_recording_dat` | `True` | Removes the ~75 GB/shank temp binary after sorting |
 
-**Quality defaults are never reduced pre-emptively.** Every first attempt —
-regardless of GPU size — runs at Kilosort4's recommended quality settings
-(`cluster_downsampling=20`, `max_cluster_subset=25000`).  Only after a real
-CUDA OOM does the script retry the same shank in a fresh subprocess on the
-same GPU with progressively reduced clustering landmarks.  Three retry tiers
-are defined in `KS4_OOM_RETRY_TIERS`:
-
-| Tier | `cluster_downsampling` | `max_cluster_subset` |
-|---:|---:|---:|
-| 1 | 40 | 10 000 |
-| 2 | 80 |  5 000 |
-| 3 | 160 |  2 500 |
-
-Each tier roughly halves peak clustering VRAM at an additional modest
-accuracy cost.  On any GPU large enough to fit a sort at quality defaults,
-no tier ever fires and clustering quality is unchanged.  See the
-troubleshooting section below for background.
+**Clustering quality is never reduced — pre-emptively or reactively.**
+`cluster_downsampling` and `max_cluster_subset` are intentionally **not**
+set in `KS4_PARAMS`, so Kilosort4's recommended defaults
+(`cluster_downsampling=20`, `max_cluster_subset=25000`) apply on every
+attempt — first run, within-session retry, and cross-session retry alike.
+When a shank OOMs, the pipeline reschedules it to run later with full
+per-GPU VRAM rather than degrading clustering parameters; see the
+troubleshooting section below for the deferred-retry mechanics.
 
 ---
 
@@ -422,8 +418,10 @@ split the GPUs between them with `CUDA_VISIBLE_DEVICES`, e.g.
 
 **2. Clustering OOM on a single 10 GiB card.** Long recordings with many
 detected spikes (~5M+ per shank) can exhaust VRAM inside Kilosort4's
-clustering phase (`kmeans_plusplus` / `assign_iclust`).  Two design choices
-mitigate this:
+clustering phase (`kmeans_plusplus` / `assign_iclust`).  The pipeline
+**never reduces clustering quality** to fit a small card — quality
+defaults stay constant across every attempt.  Three design choices keep
+shanks sorting at quality defaults:
 
 - **Per-shank subprocess isolation.** Each shank's sort runs in a freshly
   `spawn`-ed Python subprocess pinned to one GPU via `CUDA_VISIBLE_DEVICES`.
@@ -438,47 +436,33 @@ mitigate this:
   VRAM available.  Above the threshold, one slot per detected GPU is
   used (parallel across GPUs).  `--max-parallel N` (any N > 0) overrides
   this safety policy.
-- **Reactive multi-tier OOM retry.** First-attempt sorts always use
-  Kilosort4's recommended quality defaults (`cluster_downsampling=20`,
-  `max_cluster_subset=25000`) — quality is never reduced pre-emptively, on
-  any GPU size.  Only on a real CUDA OOM does the script retry the same
-  shank in a fresh subprocess on the same GPU with progressively reduced
-  clustering landmarks: tier 1 (`cluster_downsampling=40`, `max_cluster_subset=10000`),
-  tier 2 (`80, 5000`), tier 3 (`160, 2500`) — defined as `KS4_OOM_RETRY_TIERS`
-  at the top of `01_run_kilosort4.py`.  These parameters control how many
-  spikes are used as clustering landmarks; reducing them is the only thing
-  that reliably shrinks the peak clustering allocation.  `batch_size` is
-  **not** retried because it only affects preprocessing/spike detection,
-  not clustering.  On any GPU big enough to fit a sort at quality defaults,
-  no tier ever fires and clustering quality is unchanged.
-- **Three-layer deferred-retry safety net.**
-  - **Layer 1 — in-attempt tier walk.** A single sort_shank call walks
-    `KS4_OOM_RETRY_TIERS` on each OOM, retrying the same shank in a fresh
-    subprocess on the same GPU with progressively reduced clustering
-    landmarks.
-  - **Layer 2 — within-session serial retry.** If layer 1 still OOMs in
-    the parallel pass, the shank is marked `oom_deferred`.  After the
-    session's parallel pass joins, a serial retry runs with full per-GPU
-    VRAM (no contention from peer shanks).
-  - **Layer 3 — cross-session retry.** If layer 2 also OOMs, the shank
-    *stays* `oom_deferred`.  After every other shank in the entire run
-    has finished — i.e. when the GPU is at its absolute maximum free
-    VRAM — `cross_session_oom_retry()` polls for free VRAM (best-effort
-    target ≥ 95% of the largest GPU's total), picks the GPU with the
-    most free memory, and retries each remaining shank one final time.
-    Only OOMs that persist through all three layers appear as `FAILED`
-    in the final summary.
+- **Two-layer deferred OOM retry — all at quality defaults.**
+  - **Layer 1 — within-session serial retry.** A shank that OOMs in the
+    parallel pass is marked `oom_deferred`.  After the session's parallel
+    pass joins (so all other shanks have released their VRAM), a serial
+    retry runs on a pool slot with full per-GPU VRAM available, using the
+    *same* `KS4_PARAMS` — no quality reduction.
+  - **Layer 2 — cross-session retry.** If Layer 1 still OOMs, the shank
+    stays `oom_deferred`.  After every other shank in the entire run
+    has finished, `cross_session_oom_retry()` picks the GPU with the
+    most free memory and waits for free VRAM to come back within
+    `CROSS_SESSION_VRAM_TOLERANCE_GIB` of that GPU's *startup baseline*
+    (free VRAM captured before any sort began — a percentage-of-total
+    target would be unrealistic on workstations whose desktop / browser
+    holds ~0.5 GiB of foreign VRAM).  The wait timeout is
+    `CROSS_SESSION_VRAM_WAIT_S = 1800 s` (30 min), giving the user time
+    to free the GPU manually if needed.  When VRAM is ready, the shank
+    is retried one last time at the same quality defaults.
+  - Only OOMs that persist through both layers appear as `FAILED` in the
+    final summary, with a message asking the user to re-run with more
+    VRAM available or on a bigger GPU.  The script never exits early due
+    to a CUDA OOM.
 
-  The script never exits early due to a CUDA OOM; it always continues to
-  the next session/shank, and the final cross-session pass guarantees
-  that every shank that *can* fit on the available hardware will get a
-  retry attempt under the most favourable VRAM conditions of the run.
-
-If a shank still OOMs after all three layers on a small card, edit
-`KS4_OOM_RETRY_TIERS` in `01_run_kilosort4.py` to add a more aggressive
-tier (e.g. `cluster_downsampling=320, max_cluster_subset=1000`) — or move
-that shank to a larger-VRAM machine, where it will sort at quality
-defaults instead.
+If a shank still OOMs after both layers on a small card, the GPU genuinely
+cannot fit it at quality defaults — move that shank to a larger-VRAM
+machine (or, on the SWC HPC, request a larger-VRAM partition; see
+`how_to_run_in_slurm.md`).  Clustering quality is not negotiable in this
+pipeline; reducing landmark counts to force a fit is not an option.
 
 ---
 

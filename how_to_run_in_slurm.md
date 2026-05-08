@@ -344,8 +344,10 @@ What to look for:
 - **Per-shank `START` / `OK` / `FAIL` lines.** A shank can `FAIL` on the
   first attempt and `OK` on a retry; the final line for that shank is
   authoritative.
-- **`OOM` retry tier escalations.** If you see retries firing, the GPU is at
-  its VRAM limit; consider a bigger card.
+- **`DEFER` lines and within-/cross-session retries.** `DEFER` means a shank
+  hit a CUDA OOM at quality defaults and was queued for retry once VRAM is
+  free. The pipeline never reduces clustering quality — if you see deferrals
+  firing, the GPU is at its VRAM limit; consider a bigger card.
 - **Final summary panel.** Per-shank `OK` / `SKIPPED` / `FAILED` totals. **If
   this panel says any shank `FAILED`, the task's SLURM exit code can still be
   zero** — the script doesn't fail SLURM on a single bad shank.
@@ -373,7 +375,7 @@ troubleshooting section:
 
 | Stderr message | Likely cause / next step |
 |---|---|
-| `CUDA out of memory` (after retry tiers exhausted) | Move that shank to a bigger card; see "Clustering OOM" in `README.md` |
+| `CUDA out of memory` (after deferred-retry passes) | Move that shank to a bigger card; see "Clustering OOM" in `README.md` |
 | `Could not load the Qt platform plugin "xcb"` | The SBATCH script already sets `QT_QPA_PLATFORM=offscreen` — confirm the env exported correctly |
 | `kilosort4_output already exists` | Re-submit with `--overwrite` |
 | `No Neuropixels sessions found` | `/ceph` not mounted on that node, or path template wrong |
@@ -450,14 +452,17 @@ sbatch --time=48:00:00 \
 Long recordings on a small GPU running shanks serially can take 12–16 h;
 24 h is the default ceiling but isn't always enough.
 
-### 8.4 Everything OOMs even after retry tiers
+### 8.4 Persistent OOM after the deferred-retry passes
 
-You're on a card too small for these recordings. Either:
+The pipeline never reduces clustering quality — every attempt runs at
+Kilosort4's recommended defaults. If a shank still ends `FAILED` after the
+within-session and cross-session deferred-retry passes, the allocated GPU
+genuinely cannot fit that shank at quality defaults.
 
-- Request a bigger GPU partition (e.g. `--gres=gpu:a100:1` in the SBATCH
-  header, or whatever 40+ GiB card your site exposes), or
-- Add a more aggressive tier to `KS4_OOM_RETRY_TIERS` in
-  `01_run_kilosort4.py` (last resort — reduces clustering quality further).
+The fix is to request a bigger card. Edit `slurm/run_kilosort_array.sbatch`
+to ask for a larger-VRAM GPU partition (e.g. `--gres=gpu:a100:1`, or
+whatever 40+ GiB card your site exposes), then re-submit only the failed
+array indices.
 
-See the **Clustering OOM** section in the main `README.md` for full
-background on the three-layer deferred-retry safety net.
+See the **Clustering OOM** section in the main `README.md` for the full
+two-layer deferred-retry mechanics.
