@@ -3,15 +3,19 @@
 Environment check for the Kilosort4 spike sorting pipeline.
 
 Verifies that all required packages, GPU hardware, and data paths are in
-order before a full sorting run. Run this first whenever setting up the
-environment or after any package update.
+order before a full sorting run.  Reads the same YAML/JSON config that
+01_run_kilosort4.py consumes (via -f/--file) so the per-animal raw_data_path
+and output_path templates are validated identically.
 
 Usage:
-    conda run -n spikesort python 00_check_environment.py
+    conda run -n spikesort python 00_check_environment.py -f config.yml
 """
 
+import argparse
 import sys
 from pathlib import Path
+
+from pipeline_config import PipelineConfig, load_config
 
 
 # ── Rich console setup ────────────────────────────────────────────────────────
@@ -144,62 +148,114 @@ def check_kilosort4(failures: list) -> None:
     print_section("Kilosort4", t)
 
 
-def check_data_paths(failures: list) -> None:
-    npx_root = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_NPX")
-    out_root  = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_kilosort")
-
+def check_data_paths(cfg: PipelineConfig, failures: list) -> None:
+    """Validate raw_data_path and output_path for every animal in the config."""
     t = make_table()
-    run_check(t, "NPX data root exists",  lambda: str(npx_root) if npx_root.exists() else (_ for _ in ()).throw(FileNotFoundError(npx_root)))
-    run_check(t, "Sessions found",        lambda: str(len([s for s in npx_root.iterdir() if s.is_dir()])) if npx_root.exists() else "0")
-    run_check(t, "Output root writable",  lambda: (out_root.mkdir(parents=True, exist_ok=True) or str(out_root)))
+    for animal in cfg.animals:
+        npx_root = cfg.raw_for(animal)
+        out_root = cfg.output_for(animal)
 
+        run_check(
+            t, f"[{animal}] NPX data root exists",
+            lambda r=npx_root: str(r) if r.exists()
+                else (_ for _ in ()).throw(FileNotFoundError(r)),
+        )
+        run_check(
+            t, f"[{animal}] Sessions found",
+            lambda r=npx_root, a=animal: str(_count_sessions(r, a, cfg.path_is_shared))
+                if r.exists() else "0",
+        )
+        run_check(
+            t, f"[{animal}] Output root writable",
+            lambda r=out_root: (r.mkdir(parents=True, exist_ok=True) or str(r)),
+        )
     print_section("Data paths", t)
 
 
-def check_session_discovery(failures: list) -> None:
+def _count_sessions(npx_root: Path, animal: str, path_is_shared: bool) -> int:
+    if not npx_root.exists():
+        return 0
+    n = 0
+    for session_dir in npx_root.iterdir():
+        if not session_dir.is_dir():
+            continue
+        if path_is_shared and not (
+            session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
+        ):
+            continue
+        n += 1
+    return n
+
+
+def check_session_discovery(cfg: PipelineConfig, failures: list) -> None:
     """
-    For each session folder, locate the Open Ephys Record Node and list all
-    Neuropixels streams.  This mirrors what 01_run_kilosort4.py does at startup,
-    so any discovery failure here means the sorting script will also fail.
+    For each animal × session folder, locate the Open Ephys Record Node and
+    list all Neuropixels streams.  Mirrors what 01_run_kilosort4.py does at
+    startup, so any discovery failure here means the sorting script will also
+    fail.
     """
     import spikeinterface.extractors as se
-
-    npx_root = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_NPX")
-    if not npx_root.exists():
-        console.print("  [red]Cannot check sessions — data root not found[/red]")
-        return
 
     console.print("\n  [bold cyan]Session / stream discovery[/bold cyan]")
 
     found_any = False
-    for session_dir in sorted(npx_root.iterdir()):
-        if not session_dir.is_dir():
+    for animal in cfg.animals:
+        npx_root = cfg.raw_for(animal)
+        if not npx_root.exists():
+            console.print(f"  [red]FAIL[/red]  [{animal}] data root missing: {npx_root}")
+            failures.append(f"[{animal}] data root missing: {npx_root}")
             continue
-        record_node = next(session_dir.glob("Record Node *"), None)
-        if record_node is None:
-            console.print(f"  [yellow]SKIP[/yellow]  {session_dir.name}  (no Record Node folder)")
-            continue
-        try:
-            streams, _ = se.get_neo_streams("openephysbinary", str(record_node))
-            npx_streams = [s for s in streams if "Neuropix" in s]
-            console.print(f"  [green]PASS[/green]  [dim]{session_dir.name}[/dim]")
-            for s in npx_streams:
-                console.print(f"        [dim]stream:[/dim]  {s}")
-            found_any = True
-        except Exception as exc:
-            console.print(f"  [red]FAIL[/red]  {session_dir.name}: {exc}")
-            failures.append(f"Session discovery: {session_dir.name}")
+
+        for session_dir in sorted(npx_root.iterdir()):
+            if not session_dir.is_dir():
+                continue
+            if cfg.path_is_shared and not (
+                session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
+            ):
+                continue
+            record_node = next(session_dir.glob("Record Node *"), None)
+            if record_node is None:
+                console.print(
+                    f"  [yellow]SKIP[/yellow]  [{animal}] {session_dir.name}  "
+                    f"(no Record Node folder)"
+                )
+                continue
+            try:
+                streams, _ = se.get_neo_streams("openephysbinary", str(record_node))
+                npx_streams = [s for s in streams if "Neuropix" in s]
+                console.print(
+                    f"  [green]PASS[/green]  [dim][{animal}] {session_dir.name}[/dim]"
+                )
+                for s in npx_streams:
+                    console.print(f"        [dim]stream:[/dim]  {s}")
+                found_any = True
+            except Exception as exc:
+                console.print(f"  [red]FAIL[/red]  [{animal}] {session_dir.name}: {exc}")
+                failures.append(f"Session discovery: [{animal}] {session_dir.name}")
 
     if not found_any:
-        failures.append("No valid sessions discovered")
+        failures.append("No valid sessions discovered for any animal")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Environment check for the Kilosort4 spike sorting pipeline.",
+    )
+    parser.add_argument("-f", "--file", "--config", required=True, dest="config_file",
+        metavar="PATH",
+        help="Path to YAML/JSON config (animals, paths, slurm flag).  See config.example.yml.")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config_file)
+
     console.print(Panel(
         "[bold white]Kilosort4 Pipeline — Environment Check[/bold white]\n"
-        "[dim]Validates GPU, packages, and data paths before sorting[/dim]",
+        "[dim]Validates GPU, packages, and per-animal data paths before sorting[/dim]\n"
+        f"[dim]Config: {cfg.config_path}[/dim]\n"
+        f"[dim]Animals: {', '.join(cfg.animals)}[/dim]\n"
+        f"[dim]Env: {'SWC HPC (slurm)' if cfg.slurm else 'local'}[/dim]",
         border_style="cyan",
         padding=(0, 2),
     ))
@@ -210,8 +266,8 @@ def main():
     check_pytorch_cuda(failures)
     check_spikeinterface(failures)
     check_kilosort4(failures)
-    check_data_paths(failures)
-    check_session_discovery(failures)
+    check_data_paths(cfg, failures)
+    check_session_discovery(cfg, failures)
 
     # ── Final verdict ─────────────────────────────────────────────
     console.print()
@@ -226,7 +282,7 @@ def main():
     else:
         console.print(Panel(
             "[bold green]All checks passed — ready to run Kilosort4 on GPU[/bold green]\n\n"
-            "[dim]Next step:[/dim]  conda run -n spikesort python 01_run_kilosort4.py [dim]--dry-run[/dim]",
+            f"[dim]Next step:[/dim]  conda run -n spikesort python 01_run_kilosort4.py -f {cfg.config_path} [dim]--dry-run[/dim]",
             border_style="green",
             padding=(0, 2),
         ))

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
-Kilosort4 spike sorting pipeline for LUMS0013 Neuropixels 2.0 (4-shank) data.
+Kilosort4 spike sorting pipeline for Neuropixels 2.0 (4-shank) data.
+
+Configuration is loaded from a YAML or JSON file passed via -f/--file.  The
+config supplies the list of animals to sort, raw-data and output path
+templates (with `{animal}` substitution), and a `slurm` flag indicating
+whether the run is on the SWC HPC cluster or a local workstation.  See
+config.example.yml for the schema.
 
 Preprocessing applied before Kilosort4:
   1. phase_shift — corrects NP2.0 TDM channel timing offsets (~1 sample / channel)
@@ -54,22 +60,24 @@ Deferred OOM retry — two layers, all at quality defaults:
   summary, with a message asking the user to re-run on a bigger GPU or
   when more VRAM is available.
 
-Output layout:
-  {OUTPUT_ROOT}/
+Output layout (per animal, under config.output_path with {animal} substituted):
+  {output_path}/
     {session}/{stream_folder}/
       shank{n}/
         bad_channels.json
         kilosort4/
           sorter_output/     ← Phy-compatible output (spike_times.npy, params.py, …)
       preprocessing_report.json
-    logs/
+    logs/                    ← log dir lives under the first selected animal's
       run_kilosort4_{timestamp}.log
 
-Usage:
-  conda run -n spikesort python 01_run_kilosort4.py --dry-run    # validate only
-  conda run -n spikesort python 01_run_kilosort4.py              # sort all sessions
-  conda run -n spikesort python 01_run_kilosort4.py --overwrite  # re-sort existing
-  conda run -n spikesort python 01_run_kilosort4.py --session SESSION_NAME
+Usage (config-driven):
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --dry-run
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --overwrite
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --animal LUMS0013
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --session SESSION_NAME
+  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --list-tasks
 
 Important:
   Run only ONE instance of this script at a time.  Two concurrent instances
@@ -96,6 +104,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
+from pipeline_config import PipelineConfig, load_config
+
 import numpy as np
 import torch
 
@@ -110,10 +120,9 @@ from rich.table import Table
 from rich import box
 
 
-# ── Fixed paths ────────────────────────────────────────────────────────────────
-NPX_DATA_ROOT = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_NPX")
-OUTPUT_ROOT   = Path("/mnt/ssd2tb/LUMS0013/luminose_hf_kilosort")
-LOGS_DIR      = OUTPUT_ROOT / "logs"
+# Configuration (animals, raw_data_path, output_path, slurm flag) is loaded
+# from a YAML / JSON file via -f/--file at the command line.  See
+# `pipeline_config.PipelineConfig` and `config.example.yml`.
 
 # SpikeInterface I/O parallelism for parent-side preprocessing (bad-channel
 # detection, recording reads).  The Kilosort4 sort itself runs in a spawned
@@ -452,14 +461,32 @@ def cross_session_oom_retry(
 
 # ── Session / stream discovery ─────────────────────────────────────────────────
 
-def discover_sessions(session_filter: str | None = None) -> list[dict]:
+def discover_sessions(
+    npx_root: Path,
+    animal: str,
+    session_filter: str | None = None,
+    *,
+    path_is_shared: bool = False,
+) -> list[dict]:
     """
-    Walk NPX_DATA_ROOT, return one dict per Neuropixels stream.
-    Discovers the PXI slot name dynamically (it differs between sessions).
+    Walk `npx_root`, return one dict per Neuropixels stream belonging to
+    `animal`.  Discovers the PXI slot name dynamically (it differs between
+    sessions).
+
+    When `path_is_shared` is True (the config's raw_data_path template did
+    not contain `{animal}`), restricts to session folders whose name starts
+    with `f"{animal}_"` so multi-animal configs don't re-process the same
+    sessions under each animal.
     """
     jobs = []
-    for session_dir in sorted(NPX_DATA_ROOT.iterdir()):
+    if not npx_root.exists():
+        return jobs
+    for session_dir in sorted(npx_root.iterdir()):
         if not session_dir.is_dir():
+            continue
+        if path_is_shared and not (
+            session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
+        ):
             continue
         if session_filter and session_dir.name != session_filter:
             continue
@@ -478,6 +505,7 @@ def discover_sessions(session_filter: str | None = None) -> list[dict]:
                 continue
             stream_folder = stream_name.split("#")[1]
             jobs.append({
+                "animal":          animal,
                 "session_name":    session_dir.name,
                 "record_node_dir": str(record_node),
                 "stream_name":     stream_name,
@@ -843,6 +871,7 @@ def sort_shank(
 
 def run_session(
     job: dict,
+    output_root: Path,
     dry_run: bool,
     overwrite: bool,
     log: logging.Logger,
@@ -856,6 +885,9 @@ def run_session(
       4. Sort each shank with Kilosort4 (in parallel across `gpu_pool` slots).
       5. Write preprocessing_report.json.
 
+    `output_root` is the per-animal kilosort output root (resolved by
+    `PipelineConfig.output_for(animal)`).
+
     A session-level file lock (.sort.lock) prevents two script instances from
     sorting the same session concurrently.  Concurrent script-level instances
     on the same GPU set would compete for VRAM and cause OOM during clustering;
@@ -866,7 +898,7 @@ def run_session(
     stream_name   = job["stream_name"]
     stream_folder = job["stream_folder"]
 
-    session_out = OUTPUT_ROOT / session_name / stream_folder
+    session_out = output_root / session_name / stream_folder
     session_out.mkdir(parents=True, exist_ok=True)
 
     # ── Session lock ──────────────────────────────────────────────
@@ -1141,32 +1173,143 @@ def print_summary(all_results: list[dict], log: logging.Logger) -> None:
     log.info(f"Sorted: {n_done}/{n_total} shanks  |  Failed: {n_failed}")
 
 
+# ── End-of-run failure guidance ────────────────────────────────────────────────
+
+def print_failure_guidance(
+    all_results: list[dict],
+    cfg: PipelineConfig,
+    log: logging.Logger,
+) -> None:
+    """If any shanks ended in `failed`, print a prominent panel telling the
+    user how to recover.  Tone depends on `cfg.slurm` — local users are
+    pointed at bigger GPUs / SWC HPC; cluster users at larger-VRAM partitions."""
+    failed = [r for r in all_results if r["status"] == "failed"]
+    if not failed:
+        return
+
+    failed_lines = "\n".join(
+        f"  • [dim]{r['session_name']}[/dim] / shank [bold]{r['shank']}[/bold]: "
+        f"{((r.get('error') or 'failed').splitlines() or ['failed'])[0][:120]}"
+        for r in failed
+    )
+
+    if cfg.slurm:
+        body = (
+            f"[bold red]{len(failed)} shank(s) failed[/bold red] on the "
+            f"allocated GPU at quality defaults.\n"
+            f"[dim]Quality is never reduced by this pipeline — clustering "
+            f"parameters stay at Kilosort4's recommended settings.[/dim]\n\n"
+            f"{failed_lines}\n\n"
+            f"[bold]Next step on SWC HPC:[/bold]\n"
+            f"  Re-submit the failed sessions on a larger-VRAM GPU partition.  "
+            f"Edit the SBATCH header in\n"
+            f"  [dim]slurm/run_kilosort_array.sbatch[/dim] to request a bigger "
+            f"card (e.g. an A100 80 GiB),\n"
+            f"  then re-submit only the failed array indices."
+        )
+        title  = "[bold]Failed shanks need a bigger GPU partition[/bold]"
+        border = "red"
+    else:
+        body = (
+            f"[bold red]{len(failed)} shank(s) failed[/bold red] on this local "
+            f"machine at Kilosort4's quality defaults.\n"
+            f"[dim]Quality is never reduced by this pipeline — clustering "
+            f"parameters stay at Kilosort4's recommended settings, even when "
+            f"VRAM is tight.[/dim]\n\n"
+            f"{failed_lines}\n\n"
+            f"[bold]Next steps:[/bold]\n"
+            f"  1. Make sure no other process holds VRAM "
+            f"([dim]nvidia-smi[/dim]) and re-run with [cyan]--overwrite[/cyan].\n"
+            f"  2. If the local GPU is genuinely too small, re-run on a "
+            f"workstation with a larger GPU\n"
+            f"     ([dim]≥16 GiB total VRAM[/dim] is the safe threshold for "
+            f"Kilosort4 clustering at quality defaults), OR\n"
+            f"  3. Submit the run to the SWC HPC cluster — see "
+            f"[dim]slurm/README.md[/dim] and set [cyan]slurm: true[/cyan] in "
+            f"your config."
+        )
+        title  = "[bold]Failed shanks need a bigger GPU or the SWC HPC[/bold]"
+        border = "yellow"
+
+    console.print()
+    console.print(Panel(body, title=title, border_style=border, padding=(0, 2)))
+    log.warning("─" * 78)
+    log.warning(f"{len(failed)} shank(s) failed (slurm={cfg.slurm}); see end-of-run panel.")
+    for r in failed:
+        log.warning(
+            f"  FAILED  {r['session_name']} / shank {r['shank']}: "
+            f"{r.get('error') or 'failed'}"
+        )
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Kilosort4 spike sorting pipeline for LUMS0013 NP2.0 (4-shank) data",
+        description="Kilosort4 spike sorting pipeline (config-driven, multi-animal)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  python 01_run_kilosort4.py --dry-run\n"
-            "  python 01_run_kilosort4.py\n"
-            "  python 01_run_kilosort4.py --session LUMS0013_luminose_hf_goNogo_2026-04-28_11-32-31\n"
-            "  python 01_run_kilosort4.py --overwrite\n"
+            "  python 01_run_kilosort4.py -f config.yml --dry-run\n"
+            "  python 01_run_kilosort4.py -f config.yml\n"
+            "  python 01_run_kilosort4.py -f config.yml --animal LUMS0013\n"
+            "  python 01_run_kilosort4.py -f config.yml --session LUMS0013_..._11-32-31\n"
+            "  python 01_run_kilosort4.py -f config.yml --overwrite\n"
+            "  python 01_run_kilosort4.py -f config.yml --list-tasks   # SLURM enumeration\n"
         ),
     )
+    parser.add_argument("-f", "--file", "--config", required=True, dest="config_file",
+        metavar="PATH",
+        help="Path to YAML/JSON config (animals, paths, slurm flag).  See config.example.yml.")
     parser.add_argument("--dry-run", action="store_true",
-        help="Preprocessing and bad-channel detection only; skip Kilosort4")
+        help="Preprocessing and bad-channel detection only; skip Kilosort4.")
     parser.add_argument("--overwrite", action="store_true",
-        help="Re-sort shanks that already have a completed kilosort4/ output")
+        help="Re-sort shanks that already have a completed kilosort4/ output.")
+    parser.add_argument("--animal", default=None, metavar="ANIMAL_ID",
+        help="Sort only this animal (must appear in config.animals).  Default: all animals.")
     parser.add_argument("--session", default=None, metavar="SESSION_NAME",
-        help="Sort only this session folder (default: all sessions)")
-    parser.add_argument("--max-parallel", type=int, default=0, metavar="N",
-        help="Max shanks to sort concurrently.  Default 0 = auto (one slot per "
-             "detected GPU).  Set to 1 to force fully serial sorting; set higher "
-             "than the number of GPUs to oversubscribe a single big-VRAM card "
-             "(slots are round-robined across GPUs).")
-    args = parser.parse_args()
+        help="Sort only this session folder (default: all sessions for selected animals).")
+    parser.add_argument("--max-parallel", type=int, default=None, metavar="N",
+        help="Override config.max_parallel.  0 = auto (one slot per detected GPU when "
+             "total VRAM ≥ 16 GiB, else single slot pinned to the GPU with most free "
+             "VRAM); N > 0 = user override (round-robined across GPUs).")
+    parser.add_argument("--list-tasks", action="store_true",
+        help="Print one '<animal>/<session>' pair per line on stdout, then exit.  "
+             "Used by SLURM array sbatch to enumerate tasks.")
+    return parser
+
+
+def main():
+    args = _build_arg_parser().parse_args()
+    cfg  = load_config(args.config_file)
+
+    # Validate --animal filter against config.
+    if args.animal and args.animal not in cfg.animals:
+        raise SystemExit(
+            f"--animal {args.animal!r} not in config.animals "
+            f"({', '.join(cfg.animals)})"
+        )
+    animals_to_run = [args.animal] if args.animal else list(cfg.animals)
+
+    # Effective max_parallel: CLI overrides config.
+    max_parallel = args.max_parallel if args.max_parallel is not None else cfg.max_parallel
+
+    # ── --list-tasks: enumerate (animal, session) pairs and exit ─────────
+    # No CUDA / log-file setup; this is purely metadata for SLURM sbatch.
+    if args.list_tasks:
+        for animal in animals_to_run:
+            jobs = discover_sessions(
+                cfg.raw_for(animal), animal,
+                session_filter=args.session,
+                path_is_shared=cfg.path_is_shared,
+            )
+            seen = set()
+            for j in jobs:
+                if j["session_name"] in seen:
+                    continue
+                seen.add(j["session_name"])
+                print(f"{animal}/{j['session_name']}")
+        return
 
     # Parallel chunk I/O for parent-side preprocessing (bad channel detection,
     # recording reads).  Each sort subprocess sets its own n_jobs=1 internally.
@@ -1183,7 +1326,7 @@ def main():
 
     gpus = detect_gpus()
     cuda_ver = torch.version.cuda
-    gpu_pool, pool_policy_note = build_gpu_pool(args.max_parallel)
+    gpu_pool, pool_policy_note = build_gpu_pool(max_parallel)
 
     # Per-GPU baseline of free VRAM at startup, before any sort has run.
     # Used by the cross-session OOM retry pass to decide when a GPU is
@@ -1193,19 +1336,43 @@ def main():
     # this host.
     gpu_free_baseline_gib = {g["index"]: g["free_gib"] for g in gpus}
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file  = LOGS_DIR / f"run_kilosort4_{timestamp}.log"
-    log       = setup_file_logger(log_file)
+    # Discover all jobs across selected animals.  Done before opening the
+    # log file so we can fail fast (and not leave an empty log) if no
+    # sessions match.
+    all_jobs: list[dict] = []
+    for animal in animals_to_run:
+        animal_jobs = discover_sessions(
+            cfg.raw_for(animal), animal,
+            session_filter=args.session,
+            path_is_shared=cfg.path_is_shared,
+        )
+        if not animal_jobs:
+            console.print(
+                f"[yellow]No Neuropixels sessions found for "
+                f"[bold]{animal}[/bold] under {cfg.raw_for(animal)}[/yellow]"
+            )
+        all_jobs.extend(animal_jobs)
 
-    jobs = discover_sessions(session_filter=args.session)
-    if not jobs:
-        console.print(f"[red]No Neuropixels sessions found under {NPX_DATA_ROOT}[/red]")
+    if not all_jobs:
+        console.print(
+            f"[red]No Neuropixels sessions found for any animal in {cfg.config_path}[/red]"
+        )
         sys.exit(1)
 
-    n_shanks_total = len(jobs) * 4
+    # Logs go under the first selected animal's output_path/logs.  The log
+    # captures the entire multi-animal run; pinning to the first animal is
+    # an arbitrary but reproducible choice that reuses the existing layout.
+    first_animal = animals_to_run[0]
+    logs_dir = cfg.output_for(first_animal) / "logs"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file  = logs_dir / f"run_kilosort4_{timestamp}.log"
+    log       = setup_file_logger(log_file)
+
+    n_shanks_total = len(all_jobs) * 4
     mode_tag = "DRY RUN — preprocessing only" if args.dry_run else "FULL SORT"
     if args.overwrite:
         mode_tag += " + overwrite"
+    env_tag = "SWC HPC (slurm)" if cfg.slurm else "local"
 
     import spikeinterface
     from kilosort import __version__ as ks_ver
@@ -1220,48 +1387,65 @@ def main():
         f"{len(gpu_pool.gpu_indices)} GPU(s) "
         f"[{', '.join(str(i) for i in gpu_pool.gpu_indices)}]"
     )
+    animals_summary = ", ".join(animals_to_run)
     console.print(Panel(
-        f"[bold white]Kilosort4 Spike Sorting Pipeline[/bold white]  ·  LUMS0013\n"
-        f"NP2013 (4-shank, 384 ch)  ·  SpikeInterface {spikeinterface.__version__}  ·  Kilosort4 {ks_ver}\n"
-        f"CUDA {cuda_ver}\n"
+        f"[bold white]Kilosort4 Spike Sorting Pipeline[/bold white]  ·  "
+        f"animals: [cyan]{animals_summary}[/cyan]  ·  env: [cyan]{env_tag}[/cyan]\n"
+        f"NP2.0 (4-shank, 384 ch)  ·  SpikeInterface {spikeinterface.__version__}  ·  "
+        f"Kilosort4 {ks_ver}  ·  CUDA {cuda_ver}\n"
         f"{gpu_lines}\n"
         f"Parallelism: {pool_summary}\n"
         f"[dim]{pool_policy_note}[/dim]",
         border_style="cyan",
         padding=(0, 2),
     ))
+    console.print(f"  [bold]Config :[/bold]  [dim]{cfg.config_path}[/dim]")
     console.print(f"  [bold]Mode   :[/bold]  {mode_tag}")
-    console.print(f"  [bold]Jobs   :[/bold]  {len(jobs)} session(s)  ×  4 shanks  =  {n_shanks_total} sort jobs")
+    console.print(f"  [bold]Jobs   :[/bold]  {len(all_jobs)} session-stream(s)  ×  4 shanks  =  {n_shanks_total} sort jobs")
     console.print(f"  [bold]Log    :[/bold]  [dim]{log_file}[/dim]")
 
     log.info("=" * 78)
-    log.info("Kilosort4 Pipeline  —  LUMS0013 NP2.0 (4-shank)")
+    log.info(f"Kilosort4 Pipeline  —  animals: {animals_summary}  ·  env: {env_tag}")
+    log.info(f"Config  : {cfg.config_path}")
     log.info(f"Mode    : {mode_tag}")
     log.info(f"CUDA    : {cuda_ver}")
     for g in gpus:
         log.info(f"GPU {g['index']}  : {g['name']} | VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free")
     log.info(f"Pool    : {pool_summary}")
     log.info(f"Policy  : {pool_policy_note}")
-    log.info(f"Jobs    : {len(jobs)} session(s), {n_shanks_total} sort jobs")
+    log.info(f"Jobs    : {len(all_jobs)} session-stream(s), {n_shanks_total} sort jobs")
     log.info(f"Log     : {log_file}")
     log.info("=" * 78)
 
-    for j in jobs:
-        console.print(f"         [dim]·[/dim] {j['session_name']}  /  {j['stream_name']}")
-        log.info(f"  {j['session_name']}  /  {j['stream_name']}")
+    for j in all_jobs:
+        console.print(
+            f"         [dim]·[/dim] [cyan]{j['animal']}[/cyan]  /  "
+            f"{j['session_name']}  /  {j['stream_name']}"
+        )
+        log.info(f"  {j['animal']}  /  {j['session_name']}  /  {j['stream_name']}")
 
     all_results: list[dict] = []
-    for idx, job in enumerate(jobs, 1):
-        short = job["session_name"].replace("LUMS0013_luminose_hf_goNogo_", "")
+    for idx, job in enumerate(all_jobs, 1):
+        short = job["session_name"].replace(f"{job['animal']}_", "")
         console.print()
-        console.rule(f"[bold cyan]Job {idx}/{len(jobs)}  ·  {short}[/bold cyan]")
+        console.rule(
+            f"[bold cyan]Job {idx}/{len(all_jobs)}  ·  "
+            f"{job['animal']}  ·  {short}[/bold cyan]"
+        )
         log.info("")
         log.info(f"{'─' * 78}")
-        log.info(f"Job {idx}/{len(jobs)}: {job['session_name']}")
+        log.info(f"Job {idx}/{len(all_jobs)}: {job['animal']} / {job['session_name']}")
         log.info(f"{'─' * 78}")
 
         try:
-            results = run_session(job, args.dry_run, args.overwrite, log, gpu_pool)
+            results = run_session(
+                job,
+                output_root=cfg.output_for(job["animal"]),
+                dry_run=args.dry_run,
+                overwrite=args.overwrite,
+                log=log,
+                gpu_pool=gpu_pool,
+            )
             all_results.extend(results)
         except Exception as exc:
             console.print(f"  [bold red]SESSION FAILED:[/bold red] {exc}")
@@ -1283,6 +1467,7 @@ def main():
     console.print()
     console.rule("[bold]Done[/bold]")
     print_summary(all_results, log)
+    print_failure_guidance(all_results, cfg, log)
     console.print(f"\n  [dim]Log saved → {log_file}[/dim]")
     log.info(f"Log saved: {log_file}")
 

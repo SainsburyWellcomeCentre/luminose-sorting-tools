@@ -76,16 +76,60 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
 
 ## First-time setup
 
-Before sorting for the first time, verify that your environment is correctly
-configured and that all data paths are accessible:
+Before sorting for the first time, copy the example config and point it at
+your data:
 
 ```bash
-conda run -n spikesort python 00_check_environment.py
+cp config.example.yml config.yml
+$EDITOR config.yml          # set animals, raw_data_path, output_path, slurm
 ```
 
-This checks GPU/CUDA availability, SpikeInterface and Kilosort4 versions, data
-paths, and discovers all sortable sessions.  Fix any red items before
-proceeding.  The script exits with code 1 if a required component is missing.
+Then verify that your environment is correctly configured and that all data
+paths are accessible:
+
+```bash
+conda run -n spikesort python 00_check_environment.py -f config.yml
+```
+
+This checks GPU/CUDA availability, SpikeInterface and Kilosort4 versions, the
+per-animal data paths, and discovers all sortable sessions.  Fix any red
+items before proceeding — the script exits with code 1 if a required
+component is missing.
+
+---
+
+## Configuration
+
+Both entry points (`00_check_environment.py` and `01_run_kilosort4.py`) read
+the same YAML/JSON config, supplied via `-f`/`--file`:
+
+```yaml
+# config.yml
+animals:
+  - LUMS0013
+  # - LUMS0014                # add more animals here as needed
+
+raw_data_path: /mnt/ssd2tb/{animal}/luminose_hf_NPX
+output_path:   /mnt/ssd2tb/{animal}/luminose_hf_kilosort
+
+slurm: false                  # true on the SWC HPC cluster
+max_parallel: 0               # 0 = auto VRAM-aware, N > 0 = override
+```
+
+| Field | Purpose |
+|---|---|
+| `animals` | List of animal IDs to process.  Each is sorted in turn. |
+| `raw_data_path` | Path template for raw Open Ephys data.  `{animal}` is substituted per-animal at runtime. |
+| `output_path` | Path template for Kilosort4 outputs.  `{animal}` is substituted per-animal. |
+| `slurm` | `true` on the SWC HPC; `false` on a local workstation.  Affects only the end-of-run failure panel — local users get suggestions to retry on a bigger GPU or move to the cluster; cluster users get suggestions to request a larger-VRAM partition. |
+| `max_parallel` | Default concurrency.  Overridden by the `--max-parallel` CLI flag if given. |
+
+`{animal}` is optional in the path templates.  If it isn't present, the
+template is shared across animals and discovery filters session folders by
+`<animal>_*` prefix to avoid re-running the same sessions for each animal.
+
+YAML and JSON are both accepted (auto-detected by file extension).  YAML
+requires PyYAML (`pip install pyyaml`); the JSON form is stdlib-only.
 
 ---
 
@@ -93,11 +137,11 @@ proceeding.  The script exits with code 1 if a required component is missing.
 
 ```bash
 # 1. Validate preprocessing without running Kilosort4 (~1 min per session)
-conda run -n spikesort python 01_run_kilosort4.py --dry-run
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --dry-run
 
 # 2. Sort all sessions (run inside tmux — takes 3–6 h total)
 tmux new -s sorting
-conda run -n spikesort python 01_run_kilosort4.py
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml
 # Ctrl+B then D to detach; tmux attach -t sorting to re-attach
 ```
 
@@ -150,11 +194,12 @@ counts per shank — all in about a minute.  Check the numbers look reasonable
 
 ### `00_check_environment.py` — environment check
 
-Verifies GPU, CUDA, SpikeInterface, Kilosort4, data paths, and session
-discovery.  Run this first after any package change or when troubleshooting.
+Verifies GPU, CUDA, SpikeInterface, Kilosort4, per-animal data paths, and
+session discovery.  Run this first after any package change or when
+troubleshooting.
 
 ```bash
-conda run -n spikesort python 00_check_environment.py
+conda run -n spikesort python 00_check_environment.py -f config.yml
 ```
 
 ---
@@ -163,30 +208,39 @@ conda run -n spikesort python 00_check_environment.py
 
 ```bash
 # Dry-run: validate preprocessing only (no sorting launched)
-conda run -n spikesort python 01_run_kilosort4.py --dry-run
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --dry-run
 
-# Full sort — all sessions × 4 shanks
-conda run -n spikesort python 01_run_kilosort4.py
+# Full sort — every animal × every session × 4 shanks
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml
+
+# Sort one specific animal only (must appear in config.animals)
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --animal LUMS0013
 
 # Sort one specific session only
-conda run -n spikesort python 01_run_kilosort4.py \
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml \
     --session LUMS0013_luminose_hf_goNogo_2026-04-28_11-32-31
 
 # Re-sort shanks that already have completed output (e.g. after tuning KS4_PARAMS)
-conda run -n spikesort python 01_run_kilosort4.py --overwrite
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --overwrite
 
 # Force a specific concurrency (e.g. on a 24+ GiB single GPU, run 2 shanks at once)
-conda run -n spikesort python 01_run_kilosort4.py --max-parallel 2
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --max-parallel 2
+
+# List all (animal, session) tasks the config would run, one per line — used by SLURM
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --list-tasks
 ```
 
 **Flags:**
 
 | Flag | Effect |
 |---|---|
+| `-f, --file, --config PATH` | **Required.** Path to YAML/JSON config (animals, paths, slurm flag). |
 | `--dry-run` | Load data, apply preprocessing, detect bad channels, then stop.  No Kilosort4 launched. |
+| `--animal ID` | Sort only this animal (must appear in `config.animals`).  Default: every animal in the config. |
 | `--session NAME` | Process only the named session folder (exact folder name). |
 | `--overwrite` | Re-sort shanks that already have a completed `kilosort4/` output folder.  Without this flag, already-sorted shanks are skipped. |
-| `--max-parallel N` | Number of concurrent shank sorts.  Default `0` = auto: one slot per detected GPU when total VRAM ≥ 16 GiB, otherwise a single slot (fully serial).  Use `1` to force serial explicitly.  Set higher than `#GPUs` to oversubscribe a big-VRAM card; slots are round-robined across whatever GPUs are present.  Any `N > 0` bypasses the small-GPU safety policy. |
+| `--max-parallel N` | Override `config.max_parallel`.  Default keeps the config value: `0` = auto (one slot per detected GPU when total VRAM ≥ 16 GiB, otherwise a single slot, fully serial).  Use `1` to force serial explicitly.  Set higher than `#GPUs` to oversubscribe a big-VRAM card; slots are round-robined across whatever GPUs are present.  Any `N > 0` bypasses the small-GPU safety policy. |
+| `--list-tasks` | Print one `<animal>/<session>` pair per line on stdout, then exit.  Used by `slurm/run_kilosort_array.sbatch` to enumerate array tasks. |
 
 **Normal behaviour without `--overwrite`:** shanks whose `kilosort4/sorter_output/spike_times.npy`
 exists are printed as `SKIPPED` and left untouched.  Shanks that previously
