@@ -77,23 +77,45 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
 
 ## First-time setup
 
-Before sorting for the first time, copy the example config and point it at
-your data:
+### 1. Create the `spikesort` conda env
+
+The same recipe works on a local workstation and on the SWC HPC — all
+runtime dependencies live in `pyproject.toml` and the conda env in
+`environment.yml` is a thin wrapper that pip-installs the project into a
+Python 3.11 conda-forge env:
+
+```bash
+mamba env create -f environment.yml
+conda activate spikesort
+```
+
+(Substitute `conda env create` if you don't have mamba; mamba is much
+faster.)  After dependency edits, refresh with:
+
+```bash
+mamba env update -f environment.yml --prune
+```
+
+If you'd rather install into an existing env, `pip install -e .` against
+any Python 3.10–3.12 interpreter pulls the same dependencies.  See
+[`how_to_run_in_slurm.md`](how_to_run_in_slurm.md) for the cluster
+walkthrough.
+
+### 2. Copy the example config and point it at your data
 
 ```bash
 cp config.example.yml config.yml
 $EDITOR config.yml          # set animals, raw_data_path, output_path, slurm
 ```
 
-Then verify that your environment is correctly configured and that all data
-paths are accessible:
+### 3. Run the environment check
 
 ```bash
 conda run -n spikesort python 00_check_environment.py -f config.yml
 ```
 
-This checks GPU/CUDA availability, SpikeInterface and Kilosort4 versions, the
-per-animal data paths, and discovers all sortable sessions.  Fix any red
+This validates GPU/CUDA availability, SpikeInterface and Kilosort4 versions,
+the per-animal data paths, and discovers all sortable sessions.  Fix any red
 items before proceeding — the script exits with code 1 if a required
 component is missing.
 

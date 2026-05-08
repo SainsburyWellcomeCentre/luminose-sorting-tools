@@ -1,0 +1,66 @@
+# Build / dependency metadata for the Kilosort4 spike-sorting pipeline.
+#
+# This file is the single source of truth for runtime dependencies; the
+# accompanying `environment.yml` simply creates a conda env with Python +
+# pip and then runs `pip install -e .` against this file.  The same recipe
+# works on local workstations and on the SWC HPC (SLURM) — no separate
+# cluster requirements file.
+#
+# Install:
+#   mamba env create -f environment.yml      # preferred
+#   # or, into an existing env with python>=3.10,<3.13:
+#   pip install -e .
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luminose-npx-analysis"
+version = "0.1.0"
+description = "Kilosort4 spike-sorting pipeline for Neuropixels 2.0 (4-shank, NP2013) Open Ephys recordings, run via SpikeInterface."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = { text = "MIT" }
+authors = [{ name = "Sthitapati Pati" }]
+keywords = [
+    "neuropixels",
+    "spike-sorting",
+    "kilosort4",
+    "spikeinterface",
+    "electrophysiology",
+    "open-ephys",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+# Versions match the "Hardware & software" table in README.md.  spikeinterface
+# and kilosort are pinned because the pipeline assumes their exact APIs;
+# torch is left unpinned so the kilosort pin chooses a compatible CUDA wheel
+# (the pipeline imports torch directly to enumerate GPUs and check CUDA).
+dependencies = [
+    "spikeinterface[full]==0.104.3",
+    "kilosort==4.1.7",
+    "torch",
+    "numpy",
+    "rich",
+    "pyyaml",
+]
+
+[project.urls]
+Documentation = "README.md"
+SLURM = "how_to_run_in_slurm.md"
+
+# The repo is a flat collection of scripts (`00_check_environment.py`,
+# `01_run_kilosort4.py`) plus one importable module (`pipeline_config`).
+# Only the module is exposed to setuptools; the leading-digit scripts are
+# invoked by path (`python 01_run_kilosort4.py ...`), not as entry points.
+[tool.setuptools]
+py-modules = ["pipeline_config"]

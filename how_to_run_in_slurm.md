@@ -61,18 +61,23 @@ cd luminose-npx-analysis
 
 ### 2.2 Create the `spikesort` mamba env
 
+The repo ships an `environment.yml` that builds the env from
+`pyproject.toml` — same recipe as on a local workstation, no
+cluster-specific tweaks:
+
 ```bash
 source /nfs/nhome/live/$USER/miniforge3/etc/profile.d/conda.sh
-mamba create -n spikesort -c conda-forge python=3.11 -y
+mamba env create -f environment.yml
 conda activate spikesort
-
-pip install \
-    "spikeinterface[full]==0.104.3" \
-    "kilosort==4.1.7" \
-    rich pyyaml
 ```
 
-Versions match the **Hardware & software** table in the main `README.md`.
+Versions (`spikeinterface[full]==0.104.3`, `kilosort==4.1.7`, …) match the
+**Hardware & software** table in the main `README.md` and are pinned in
+`pyproject.toml`.  Refresh after dependency edits with:
+
+```bash
+mamba env update -f environment.yml --prune
+```
 
 If you don't have miniforge yet, the SWC HPC docs cover the install — the
 canonical path is `/nfs/nhome/live/$USER/miniforge3`.

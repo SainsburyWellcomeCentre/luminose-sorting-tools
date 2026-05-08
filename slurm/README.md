@@ -18,15 +18,10 @@ git clone <repo-url> luminose-npx-analysis
 cd luminose-npx-analysis
 
 # 2. Create the spikesort env (uses your existing mamba install)
+#    environment.yml + pyproject.toml install the same versions used locally.
 source /nfs/nhome/live/$USER/miniforge3/etc/profile.d/conda.sh
-mamba create -n spikesort -c conda-forge python=3.11 -y
+mamba env create -f environment.yml
 conda activate spikesort
-
-# Versions match the main README's "Hardware & software" table.
-pip install \
-    "spikeinterface[full]==0.104.3" \
-    "kilosort==4.1.7" \
-    rich pyyaml
 
 # 3. Make a cluster config — copy the example, point paths at /ceph,
 #    and set `slurm: true` so failure messages tailor to the cluster.

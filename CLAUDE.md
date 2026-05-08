@@ -17,6 +17,18 @@ acquired with Open Ephys Binary, sorted by **Kilosort4** via
 | `01_run_kilosort4.py` | Main pipeline. Per-session preprocessing + per-shank Kilosort4 in isolated subprocesses. |
 | `slurm/run_kilosort_array.sbatch` | SBATCH wrapper: one array task per `(animal, session)`, one GPU per task. |
 | `config.example.yml` | Schema example. Always edit a copy, never commit `config.yml`. |
+| `pyproject.toml` | Single source of truth for runtime deps (spikeinterface, kilosort, torch, numpy, rich, pyyaml). Exposes `pipeline_config` as a py-module so `pip install -e .` works. |
+| `environment.yml` | Thin conda wrapper: builds the `spikesort` env (python 3.11, conda-forge) and runs `pip install -e .` against `pyproject.toml`. Same recipe local + SLURM. |
+
+Canonical install (both local and SWC HPC):
+
+```bash
+mamba env create -f environment.yml   # or: mamba env update -f environment.yml --prune
+conda activate spikesort
+```
+
+If a dependency change is needed, edit `pyproject.toml` (not
+`environment.yml`); the env file just delegates to pip.
 
 ## Invariants — do NOT change without an explicit ask
 
