@@ -78,10 +78,18 @@ If a dependency change is needed, edit `pyproject.toml` (not
 ## Conventions
 
 - The config is the single source of truth for animals/paths/`slurm`
-  flag/`max_parallel`. Both entry points must accept `-f/--file/--config`.
+  flag/`max_parallel`/`sessions`. Both entry points must accept `-f/--file/--config`.
 - `{animal}` substitution happens at `PipelineConfig.raw_for(animal)` /
   `output_for(animal)`. `path_is_shared` triggers the `<animal>_*` session
   filter when the path template doesn't include `{animal}`.
+- Optional `cfg.sessions` is a list of filter rules. Each entry is either
+  a `YYYY-MM-DD` date (substring match against the session folder name —
+  picks every session recorded that day) or a full session folder name
+  (exact match). Rules combine with OR; empty list = no filter. Logic
+  lives in `pipeline_config.session_matches()` and is applied by both
+  `discover_sessions()` and `00_check_environment.py`. The CLI flag
+  `--session NAME` overrides `cfg.sessions` entirely with a single-rule
+  exact match (this is what the SLURM array workflow uses per task).
 - Logging: `clog(console_msg, log, file_msg=...)` writes rich to terminal
   and plain text to the per-run pipeline log
   (`<output_path>/logs/run_kilosort4_<ts>.log`, resolved for the *first*

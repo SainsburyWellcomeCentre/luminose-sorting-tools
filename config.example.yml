@@ -36,3 +36,20 @@ slurm: false
 #   N > 0 = user override (round-robined across detected GPUs).
 # The CLI flag --max-parallel takes precedence over this value.
 max_parallel: 0
+
+# Optional: restrict which sessions are sorted.  Empty / omitted → all
+# discovered sessions are sorted (current default).
+#
+# Each list entry is auto-classified:
+#   - `YYYY-MM-DD` (e.g. 2026-04-29) → substring match against the session
+#     folder name, so every session recorded on that calendar day is
+#     included regardless of recording-start time.
+#   - anything else → exact match against the session folder name.
+#
+# Rules combine with OR — a session passes if it matches any entry.
+# The CLI flag `--session NAME` (single exact name) overrides this list.
+#
+# sessions:
+#   - 2026-04-29
+#   - LUMS0013_luminose_hf_goNogo_2026-04-30_12-23-43
+sessions: []

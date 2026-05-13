@@ -27,9 +27,9 @@ Binary format and sorted using **Kilosort4** via **SpikeInterface**.
 |---|---|
 | Probe | NP2013 — Neuropixels 2.0 multishank, 4 shanks × 96 ch = 384 ch |
 | Sample rate | 30 kHz |
-| Acquisition | Open Ephys Binary (`.oebin` / `.dat`) |
-| GPU(s) | Any NVIDIA GPU with ≥10 GiB VRAM; auto-scales to multi-GPU |
-| Reference dev box | NVIDIA GeForce RTX 3080 (10 GiB VRAM) |
+| Acquisition | Open Ephys Binary (`.oebin` / `.dat`) — works with both Open Ephys PXIe and IMEC OneBox acquisition hardware as long as recording is via the Open Ephys GUI |
+| GPU(s) | NVIDIA GPU; **≥16 GiB VRAM recommended** for local use. Auto-scales to multi-GPU. |
+| Reference dev box | NVIDIA GeForce RTX 3080 (10 GiB VRAM) ⚠️ — *barely enough; large recordings may produce sorting failures on some shanks even after deferred retry. For a comfortable single-GPU local rig, choose a card with ≥16 GiB VRAM.* |
 | Conda env | `spikesort` |
 | SpikeInterface | 0.104.3 |
 | Kilosort4 | 4.1.7 |
@@ -137,6 +137,13 @@ output_path:   /mnt/ssd2tb/{animal}/luminose_hf_kilosort
 
 slurm: false                  # true on the SWC HPC cluster
 max_parallel: 0               # 0 = auto VRAM-aware, N > 0 = override
+
+# Optional — restrict which sessions get sorted.  Each entry is either a
+# date (YYYY-MM-DD, matches any session recorded that day) or a full
+# session folder name (exact match).  Empty / omitted = sort everything.
+sessions:
+  - 2026-04-29
+  - LUMS0013_luminose_hf_goNogo_2026-04-30_12-23-43
 ```
 
 | Field | Purpose |
@@ -146,6 +153,7 @@ max_parallel: 0               # 0 = auto VRAM-aware, N > 0 = override
 | `output_path` | Path template for Kilosort4 outputs.  `{animal}` is substituted per-animal. |
 | `slurm` | `true` on the SWC HPC; `false` on a local workstation.  Affects only the end-of-run failure panel — local users get suggestions to retry on a bigger GPU or move to the cluster; cluster users get suggestions to request a larger-VRAM partition. |
 | `max_parallel` | Default concurrency.  Overridden by the `--max-parallel` CLI flag if given. |
+| `sessions` | Optional list of session filters.  Each entry is either a date (`YYYY-MM-DD`, substring match — picks every session recorded that day) or a full session folder name (exact match).  Empty / omitted = sort every discovered session.  Rules combine with OR.  The CLI flag `--session NAME` overrides this list. |
 
 `{animal}` is optional in the path templates.  If it isn't present, the
 template is shared across animals and discovery filters session folders by
@@ -153,6 +161,37 @@ template is shared across animals and discovery filters session folders by
 
 YAML and JSON are both accepted (auto-detected by file extension).  YAML
 requires PyYAML (`pip install pyyaml`); the JSON form is stdlib-only.
+
+### Selecting which sessions to sort
+
+Three ways to narrow down the sort, in increasing order of "stickiness":
+
+1. **`--session SESSION_NAME` (one-shot, CLI).** Exact folder-name match,
+   single session.  Overrides any `sessions:` filter in the config.  Best
+   for ad-hoc re-runs and for the SLURM array workflow, where each task
+   targets one session.
+2. **`sessions:` in the config (persistent, multi-session).** A list of
+   rules; each rule is either a date (`YYYY-MM-DD`) or a full session
+   name.  A session is included if it matches *any* rule.  Use this when
+   you want to re-run "all of Monday's recordings" or a hand-picked
+   subset and not have to remember the flag on every invocation.
+3. **No filter (default).** All discovered sessions for every animal in
+   `animals` are sorted.
+
+Example — sort everything recorded on 28 April and one explicitly-named
+session from 30 April:
+
+```yaml
+sessions:
+  - 2026-04-28
+  - LUMS0013_luminose_hf_goNogo_2026-04-30_12-23-43
+```
+
+Confirm the filter resolves to the sessions you expect before launching:
+
+```bash
+conda run -n spikesort python 01_run_kilosort4.py -f config.yml --list-tasks
+```
 
 ---
 
@@ -260,7 +299,7 @@ conda run -n spikesort python 01_run_kilosort4.py -f config.yml --list-tasks
 | `-f, --file, --config PATH` | **Required.** Path to YAML/JSON config (animals, paths, slurm flag). |
 | `--dry-run` | Load data, apply preprocessing, detect bad channels, then stop.  No Kilosort4 launched. |
 | `--animal ID` | Sort only this animal (must appear in `config.animals`).  Default: every animal in the config. |
-| `--session NAME` | Process only the named session folder (exact folder name). |
+| `--session NAME` | Process only this session folder (exact name).  Overrides `config.sessions` when both are set.  For multi-session or date-based filters, use the `sessions:` list in the config — see [Selecting which sessions to sort](#selecting-which-sessions-to-sort). |
 | `--overwrite` | Re-sort shanks that already have a completed `kilosort4/` output folder.  Without this flag, already-sorted shanks are skipped. |
 | `--max-parallel N` | Override `config.max_parallel`.  Default keeps the config value: `0` = auto (one slot per detected GPU when total VRAM ≥ 16 GiB, otherwise a single slot, fully serial).  Use `1` to force serial explicitly.  Set higher than `#GPUs` to oversubscribe a big-VRAM card; slots are round-robined across whatever GPUs are present.  Any `N > 0` bypasses the small-GPU safety policy. |
 | `--list-tasks` | Print one `<animal>/<session>` pair per line on stdout, then exit.  Used by `slurm/run_kilosort_array.sbatch` to enumerate array tasks. |

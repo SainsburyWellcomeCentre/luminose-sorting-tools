@@ -104,7 +104,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from pipeline_config import PipelineConfig, load_config
+from pipeline_config import PipelineConfig, load_config, session_matches
 
 import numpy as np
 import torch
@@ -464,7 +464,7 @@ def cross_session_oom_retry(
 def discover_sessions(
     npx_root: Path,
     animal: str,
-    session_filter: str | None = None,
+    session_filters: list[str] | None = None,
     *,
     path_is_shared: bool = False,
 ) -> list[dict]:
@@ -477,10 +477,15 @@ def discover_sessions(
     not contain `{animal}`), restricts to session folders whose name starts
     with `f"{animal}_"` so multi-animal configs don't re-process the same
     sessions under each animal.
+
+    `session_filters`: optional list of rules; each rule is either a
+    `YYYY-MM-DD` date (substring match) or a full session folder name
+    (exact match).  An empty or None list disables filtering.
     """
     jobs = []
     if not npx_root.exists():
         return jobs
+    filters = session_filters or []
     for session_dir in sorted(npx_root.iterdir()):
         if not session_dir.is_dir():
             continue
@@ -488,7 +493,7 @@ def discover_sessions(
             session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
         ):
             continue
-        if session_filter and session_dir.name != session_filter:
+        if not session_matches(session_dir.name, filters):
             continue
 
         record_node = next(session_dir.glob("Record Node *"), None)
@@ -1268,7 +1273,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--animal", default=None, metavar="ANIMAL_ID",
         help="Sort only this animal (must appear in config.animals).  Default: all animals.")
     parser.add_argument("--session", default=None, metavar="SESSION_NAME",
-        help="Sort only this session folder (default: all sessions for selected animals).")
+        help="Sort only this session folder (exact name).  Overrides "
+             "config.sessions if both are set.  For multi-session filters "
+             "or filtering by date, use the `sessions:` list in the config.")
     parser.add_argument("--max-parallel", type=int, default=None, metavar="N",
         help="Override config.max_parallel.  0 = auto (one slot per detected GPU when "
              "total VRAM ≥ 16 GiB, else single slot pinned to the GPU with most free "
@@ -1294,13 +1301,18 @@ def main():
     # Effective max_parallel: CLI overrides config.
     max_parallel = args.max_parallel if args.max_parallel is not None else cfg.max_parallel
 
+    # Effective session filter: CLI --session is a single-rule exact match
+    # and overrides cfg.sessions entirely.  Otherwise the config filter
+    # (dates and/or full names) applies; empty list = no filter.
+    effective_session_filters = [args.session] if args.session else list(cfg.sessions)
+
     # ── --list-tasks: enumerate (animal, session) pairs and exit ─────────
     # No CUDA / log-file setup; this is purely metadata for SLURM sbatch.
     if args.list_tasks:
         for animal in animals_to_run:
             jobs = discover_sessions(
                 cfg.raw_for(animal), animal,
-                session_filter=args.session,
+                session_filters=effective_session_filters,
                 path_is_shared=cfg.path_is_shared,
             )
             seen = set()
@@ -1343,7 +1355,7 @@ def main():
     for animal in animals_to_run:
         animal_jobs = discover_sessions(
             cfg.raw_for(animal), animal,
-            session_filter=args.session,
+            session_filters=effective_session_filters,
             path_is_shared=cfg.path_is_shared,
         )
         if not animal_jobs:

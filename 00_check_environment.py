@@ -15,7 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from pipeline_config import PipelineConfig, load_config
+from pipeline_config import PipelineConfig, load_config, session_matches
 
 
 # ── Rich console setup ────────────────────────────────────────────────────────
@@ -162,8 +162,9 @@ def check_data_paths(cfg: PipelineConfig, failures: list) -> None:
         )
         run_check(
             t, f"[{animal}] Sessions found",
-            lambda r=npx_root, a=animal: str(_count_sessions(r, a, cfg.path_is_shared))
-                if r.exists() else "0",
+            lambda r=npx_root, a=animal: str(
+                _count_sessions(r, a, cfg.path_is_shared, cfg.sessions)
+            ) if r.exists() else "0",
         )
         run_check(
             t, f"[{animal}] Output root writable",
@@ -172,9 +173,13 @@ def check_data_paths(cfg: PipelineConfig, failures: list) -> None:
     print_section("Data paths", t)
 
 
-def _count_sessions(npx_root: Path, animal: str, path_is_shared: bool) -> int:
+def _count_sessions(
+    npx_root: Path, animal: str, path_is_shared: bool,
+    session_filters: list[str] | None = None,
+) -> int:
     if not npx_root.exists():
         return 0
+    filters = session_filters or []
     n = 0
     for session_dir in npx_root.iterdir():
         if not session_dir.is_dir():
@@ -182,6 +187,8 @@ def _count_sessions(npx_root: Path, animal: str, path_is_shared: bool) -> int:
         if path_is_shared and not (
             session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
         ):
+            continue
+        if not session_matches(session_dir.name, filters):
             continue
         n += 1
     return n
@@ -197,6 +204,10 @@ def check_session_discovery(cfg: PipelineConfig, failures: list) -> None:
     import spikeinterface.extractors as se
 
     console.print("\n  [bold cyan]Session / stream discovery[/bold cyan]")
+    if cfg.sessions:
+        console.print(
+            f"  [dim]Filter active — config.sessions = {cfg.sessions}[/dim]"
+        )
 
     found_any = False
     for animal in cfg.animals:
@@ -212,6 +223,8 @@ def check_session_discovery(cfg: PipelineConfig, failures: list) -> None:
             if cfg.path_is_shared and not (
                 session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
             ):
+                continue
+            if not session_matches(session_dir.name, cfg.sessions):
                 continue
             record_node = next(session_dir.glob("Record Node *"), None)
             if record_node is None:

@@ -79,8 +79,9 @@ Versions (`spikeinterface[full]==0.104.3`, `kilosort==4.1.7`, …) match the
 mamba env update -f environment.yml --prune
 ```
 
-If you don't have miniforge yet, the SWC HPC docs cover the install — the
-canonical path is `/nfs/nhome/live/$USER/miniforge3`.
+If you don't have miniforge yet, install it from the
+[miniforge website](https://github.com/conda-forge/miniforge) — the
+canonical path on SWC HPC is `/nfs/nhome/live/$USER/miniforge3`.
 
 ### 2.3 Verify the SBATCH script exists and is executable
 
@@ -123,6 +124,26 @@ max_parallel: 0
 
 You can keep multiple configs side-by-side (e.g. `config.lums0013.yml`,
 `config.lums0014.yml`) and pass whichever one you need at submission time.
+
+### Restricting which sessions get queued
+
+By default the pipeline enumerates every session under `raw_data_path` and
+queues one array task per session. To queue only a subset (e.g. just one
+day's recordings, or a hand-picked list while you debug a single
+session), add a `sessions:` filter to the config:
+
+```yaml
+sessions:
+  - 2026-04-29                                              # any session recorded that day
+  - LUMS0013_luminose_hf_goNogo_2026-04-30_12-23-43         # specific session
+```
+
+Each rule is either a `YYYY-MM-DD` date (substring match against the
+session folder name) or a full session folder name (exact match). A
+session is included if it matches any rule. `--list-tasks` reflects the
+filter, so `N=$(... --list-tasks | wc -l)` already gives you the right
+array size — see §5.1. This is the preferred way to limit the run; it's
+clearer than slicing array indices and survives across resubmissions.
 
 ---
 
@@ -180,9 +201,24 @@ sbatch --export=ALL,CONFIG_FILE=config.lums0014.yml \
        --array=0-2 slurm/run_kilosort_array.sbatch
 ```
 
-### 5.3 Sort one session only
+### 5.3 Sort one (or a few) sessions only
 
-Find its index in the `--list-tasks` output (zero-based), then:
+Two equally valid approaches:
+
+**Filter in the config (preferred, persistent).** Add a `sessions:` list
+to `config.cluster.yml` — see §3 *Restricting which sessions get
+queued*. `--list-tasks` then enumerates only the matching sessions, so
+you can submit the whole filtered array:
+
+```bash
+N=$(python 01_run_kilosort4.py -f config.cluster.yml --list-tasks | wc -l)
+sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
+       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch
+```
+
+**Slice the array index (ad-hoc).** Look up the index of the session
+you want in the unfiltered `--list-tasks` output (zero-based) and pass
+it directly:
 
 ```bash
 sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \

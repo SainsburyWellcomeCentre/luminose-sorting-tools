@@ -78,7 +78,11 @@ sbatch --export=ALL,CONFIG_FILE=config.cluster.yml slurm/run_kilosort_array.sbat
   sbatch --export=ALL,CONFIG_FILE=config.lums0014.yml \
          --array=0-2 slurm/run_kilosort_array.sbatch
   ```
-- **Sort one (animal, session) only**: pass its array index, e.g. `--array=1`.
+- **Sort one (animal, session) only**: either pass its array index
+  (e.g. `--array=1`), or add a `sessions:` filter to the config so
+  `--list-tasks` only enumerates the sessions you care about
+  (entries can be `YYYY-MM-DD` dates or full session folder names —
+  see the main `how_to_run_in_slurm.md` §3 for details).
 - **Re-sort completed shanks**: append flags after the script name; they're
   forwarded to `01_run_kilosort4.py`:
   ```bash
