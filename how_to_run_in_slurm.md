@@ -96,14 +96,20 @@ If it lost its execute bit somewhere, `chmod +x slurm/run_kilosort_array.sbatch`
 
 ## 3. Write a cluster config
 
-Copy the example and edit paths to point at `/ceph`:
+The repo ships **two** config files at the root:
+
+| File | Purpose |
+|---|---|
+| `config.example.yml` | Template with local-workstation defaults (`slurm: false`, local paths). Don't edit. |
+| `config.cluster.yml` | Ready for SWC HPC — `slurm: true`, `/ceph` paths, `max_parallel: 0`. **Edit this one.** |
+
+Open `config.cluster.yml` and set `animals:` to the IDs you want sorted:
 
 ```bash
-cp config.example.yml config.cluster.yml
 $EDITOR config.cluster.yml
 ```
 
-Minimum cluster config:
+The shipped contents:
 
 ```yaml
 animals:
@@ -122,8 +128,39 @@ max_parallel: 0
   sorts shanks serially. Do **not** set `max_parallel` higher unless you also
   request a bigger card in the SBATCH header (see §5.4).
 
-You can keep multiple configs side-by-side (e.g. `config.lums0013.yml`,
+You can keep multiple configs side-by-side (e.g. copy to
 `config.lums0014.yml`) and pass whichever one you need at submission time.
+
+### Paths — what goes where, and why
+
+Two unrelated kinds of paths live in this workflow; mixing them up is the
+most common source of submit-time failures.
+
+1. **Config paths point at your data on `/ceph`** — `raw_data_path` and
+   `output_path` are templates. `{animal}` is substituted from each entry
+   in `animals:`. If your animals share a directory layout one template
+   covers all of them; if not, give each its own config. **Use absolute
+   paths.** Relative paths get resolved against whatever directory the job
+   happens to start in (the SLURM spool dir under `sbatch`, not your repo).
+2. **The repo path points at your code on `/nfs`** — by convention
+   `/nfs/nhome/live/$USER/Repos/luminose-npx-analysis`. The SBATCH script
+   needs to know this to find `01_run_kilosort4.py`. It resolves the repo
+   root in three steps (first that succeeds wins):
+   1. `REPO_DIR` from the `--export` env-var list — what `slurm/submit.sh`
+      sets explicitly. This is the most reliable.
+   2. `$SLURM_SUBMIT_DIR` — set automatically by `sbatch` to whatever
+      directory you submitted from. **Submit from the repo root** and
+      this is correct.
+   3. The directory containing the script — wrong under SLURM (the script
+      is staged into `/var/lib/slurm/slurmd/...`), so this is only used
+      as a last-resort fallback for non-SLURM execution.
+
+   The script verifies `01_run_kilosort4.py` exists in the chosen
+   `REPO_DIR` and bails with a clear message otherwise.
+
+The `slurm/submit.sh` wrapper (§5.1) handles both — it sets `REPO_DIR` and
+passes `CONFIG_FILE` as an absolute path so neither depends on `cwd` at
+job-start time.
 
 ### Restricting which sessions get queued
 
@@ -178,75 +215,86 @@ python 01_run_kilosort4.py -f config.cluster.yml --list-tasks
 
 ## 5. Submit the job array
 
-### 5.1 Basic submission (one task per session, auto-sized)
+Two equivalent ways to submit.  The wrapper is friendlier; raw `sbatch` is
+the underlying primitive and always works.  Whichever you pick:
+
+```
+Submitted batch job 12345
+```
+
+Note the job ID — you'll use it for monitoring (§6).
+
+### 5.1 Option A — `slurm/submit.sh` (recommended)
+
+Counts tasks via `--list-tasks`, sizes `--array` to match, and passes
+absolute `CONFIG_FILE` + `REPO_DIR` via `--export`:
 
 ```bash
-CONFIG_FILE=config.cluster.yml
+cd /nfs/nhome/live/$USER/Repos/luminose-npx-analysis
+./slurm/submit.sh                                # uses config.cluster.yml
+./slurm/submit.sh config.lums0014.yml            # different config
+./slurm/submit.sh config.cluster.yml -- --overwrite   # forward args to python
+```
+
+Anything after `--` is forwarded to `01_run_kilosort4.py`.
+
+### 5.2 Option B — raw `sbatch`
+
+```bash
+cd /nfs/nhome/live/$USER/Repos/luminose-npx-analysis
+CONFIG_FILE="$(pwd)/config.cluster.yml"
 N=$(python 01_run_kilosort4.py -f "$CONFIG_FILE" --list-tasks | wc -l)
 
 sbatch --export=ALL,CONFIG_FILE="$CONFIG_FILE" \
        --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch
 ```
 
-`sbatch` prints the job ID — note it down, you'll use it to monitor:
+Two rules to keep raw `sbatch` working:
 
-```
-Submitted batch job 12345
-```
+1. **Submit from the repo root.**  `sbatch` sets `$SLURM_SUBMIT_DIR` to
+   where you ran it, and the SBATCH script uses that to locate
+   `01_run_kilosort4.py`.
+2. **Pass `CONFIG_FILE` as an absolute path.**  `sbatch` stages the
+   script into `/var/lib/slurm/slurmd/.../slurm_script` and runs it
+   from there, so a bare filename would resolve against the spool dir.
 
-### 5.2 Submit a different config
+Append flags after the script name to forward them to Python:
 
 ```bash
-sbatch --export=ALL,CONFIG_FILE=config.lums0014.yml \
-       --array=0-2 slurm/run_kilosort_array.sbatch
+sbatch --export=ALL,CONFIG_FILE="$CONFIG_FILE" \
+       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --overwrite
 ```
 
 ### 5.3 Sort one (or a few) sessions only
 
-Two equally valid approaches:
-
 **Filter in the config (preferred, persistent).** Add a `sessions:` list
 to `config.cluster.yml` — see §3 *Restricting which sessions get
 queued*. `--list-tasks` then enumerates only the matching sessions, so
-you can submit the whole filtered array:
-
-```bash
-N=$(python 01_run_kilosort4.py -f config.cluster.yml --list-tasks | wc -l)
-sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
-       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch
-```
+both the wrapper and `--array=0-$((N-1))` auto-size to the filtered set.
 
 **Slice the array index (ad-hoc).** Look up the index of the session
 you want in the unfiltered `--list-tasks` output (zero-based) and pass
-it directly:
+it to `sbatch` directly:
 
 ```bash
-sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
+sbatch --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
        --array=1 slurm/run_kilosort_array.sbatch
 ```
 
-### 5.4 Re-sort completed shanks (`--overwrite`) and other forwarded flags
-
-Anything after the script name is forwarded to `01_run_kilosort4.py`:
-
-```bash
-sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
-       --array=0-2 slurm/run_kilosort_array.sbatch --overwrite
-```
-
-### 5.5 Bigger GPU + parallel shanks
+### 5.4 Bigger GPU + parallel shanks
 
 The default SBATCH header asks for `--gres=gpu:1` (any GPU) and runs shanks
-serially. To run multiple shanks per task on a 16+ GiB card, edit the header
-and forward `--max-parallel`:
+serially. To run multiple shanks per task on a 16+ GiB card, edit the
+header and forward `--max-parallel`:
 
 ```bash
 # in slurm/run_kilosort_array.sbatch:
 #SBATCH --gres=gpu:a100:1
 
-# at submit:
-sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
-       --array=0-2 slurm/run_kilosort_array.sbatch --max-parallel 4
+# at submit (either path works):
+./slurm/submit.sh config.cluster.yml -- --max-parallel 4
+sbatch --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
+       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --max-parallel 4
 ```
 
 ---

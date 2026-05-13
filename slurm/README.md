@@ -1,110 +1,132 @@
 # SLURM workflow — SWC HPC
 
 Run the Kilosort4 pipeline as a job array on the SWC HPC: one task per
-(animal, session) pair, one GPU per task.  All paths live on
-`/nfs/nhome/live/$USER` (code, mamba env) and `/ceph/harris/luminose/...`
-(data, outputs), wired up through a YAML/JSON config that the python script
-also consumes interactively.
+`(animal, session)` pair, one GPU per task.  Code lives in
+`/nfs/nhome/live/$USER`, data and outputs on `/ceph/harris/luminose/...` —
+wired together by a YAML config that both Python entry points consume.
 
-## One-time setup
+> Long-form walkthrough — monitoring, log-reading, troubleshooting — lives
+> in [`../how_to_run_in_slurm.md`](../how_to_run_in_slurm.md).  This file
+> is the terse reference.
+
+---
+
+## 1. One-time setup
 
 On a login node:
 
 ```bash
-# 1. Clone the repo into your home folder
 mkdir -p /nfs/nhome/live/$USER/Repos
 cd /nfs/nhome/live/$USER/Repos
 git clone <repo-url> luminose-npx-analysis
 cd luminose-npx-analysis
 
-# 2. Create the spikesort env (uses your existing mamba install)
-#    environment.yml + pyproject.toml install the same versions used locally.
+# Build the spikesort env (same recipe as local — see pyproject.toml)
 source /nfs/nhome/live/$USER/miniforge3/etc/profile.d/conda.sh
 mamba env create -f environment.yml
 conda activate spikesort
 
-# 3. Make a cluster config — copy the example, point paths at /ceph,
-#    and set `slurm: true` so failure messages tailor to the cluster.
-cp config.example.yml config.cluster.yml
+# Edit the cluster config — set `animals:`, adjust paths if needed
 $EDITOR config.cluster.yml
 ```
 
-`config.cluster.yml` should look like:
+The repo ships with **`config.cluster.yml`** pre-populated for SWC HPC
+(`slurm: true`, `/ceph` paths, `max_parallel: 0`).  Edit it in place; copy
+to a new name (`config.lums0014.yml`, etc.) only if you need per-animal
+configs side-by-side.
 
-```yaml
-animals:
-  - LUMS0013
+## 2. Sanity-check the environment
 
-raw_data_path: /ceph/harris/luminose/luminoseData/{animal}/luminose_hf_NPX
-output_path:   /ceph/harris/luminose/luminoseData/{animal}/luminose_hf_kilosort
-
-slurm: true
-max_parallel: 0
-```
+From a GPU node (grab an interactive shell first):
 
 ```bash
-# 4. Sanity check (run from a GPU node — `srun` an interactive shell first)
-srun --partition=gpu --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=00:30:00 --pty bash
-python 00_check_environment.py -f config.cluster.yml
+srun --partition=gpu --gres=gpu:1 --cpus-per-task=4 --mem=16G \
+     --time=00:30:00 --pty bash
+
+python 00_check_environment.py -f config.cluster.yml          # all checks pass
+python 01_run_kilosort4.py    -f config.cluster.yml --list-tasks  # one (animal, session) per line
 exit
 ```
 
-All checks should pass before submitting array jobs.
+## 3. Submit the array
 
-## Submitting the array
+Two equivalent options — pick whichever you prefer.
 
-From the repo root:
+### A. Wrapper (recommended for everyday use)
+
+`slurm/submit.sh` counts tasks via `--list-tasks` and sizes `--array` to
+match.  It also passes absolute paths for `CONFIG_FILE` and `REPO_DIR` via
+`--export`, so it works regardless of where you invoke it from.
 
 ```bash
-# 1. Count tasks the pipeline would run (one per animal × session)
-CONFIG_FILE=config.cluster.yml
+cd /nfs/nhome/live/$USER/Repos/luminose-npx-analysis
+./slurm/submit.sh                                # uses config.cluster.yml
+./slurm/submit.sh config.lums0014.yml            # different config
+./slurm/submit.sh config.cluster.yml -- --overwrite   # forward args to python
+```
+
+Anything after `--` is forwarded to `01_run_kilosort4.py`.
+
+### B. Direct `sbatch` (always works)
+
+```bash
+cd /nfs/nhome/live/$USER/Repos/luminose-npx-analysis
+CONFIG_FILE="$(pwd)/config.cluster.yml"
 N=$(python 01_run_kilosort4.py -f "$CONFIG_FILE" --list-tasks | wc -l)
 
-# 2. Submit one array task per (animal, session) pair
 sbatch --export=ALL,CONFIG_FILE="$CONFIG_FILE" \
        --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch
 ```
 
-Or, if you trust the default in the script (currently sized for 3 tasks):
+Submit *from the repo root* so `$SLURM_SUBMIT_DIR` points the job at the
+right place; pass `CONFIG_FILE` as an absolute path so the script can find
+it after SLURM stages it.  Append flags after the script name to forward
+them to Python (e.g. `… run_kilosort_array.sbatch --overwrite`).
 
-```bash
-sbatch --export=ALL,CONFIG_FILE=config.cluster.yml slurm/run_kilosort_array.sbatch
-```
+Both routes produce `Submitted batch job 12345` on success.  Note the job
+ID — you'll use it for monitoring (see `how_to_run_in_slurm.md` §6).
 
-## Common tweaks
+## 4. Paths — what's where and why
 
-- **Different config**: change `CONFIG_FILE` in `--export`:
-  ```bash
-  sbatch --export=ALL,CONFIG_FILE=config.lums0014.yml \
-         --array=0-2 slurm/run_kilosort_array.sbatch
-  ```
-- **Sort one (animal, session) only**: either pass its array index
-  (e.g. `--array=1`), or add a `sessions:` filter to the config so
-  `--list-tasks` only enumerates the sessions you care about
-  (entries can be `YYYY-MM-DD` dates or full session folder names —
-  see the main `how_to_run_in_slurm.md` §3 for details).
-- **Re-sort completed shanks**: append flags after the script name; they're
-  forwarded to `01_run_kilosort4.py`:
-  ```bash
-  sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
-         --array=0-2 slurm/run_kilosort_array.sbatch --overwrite
-  ```
-- **Parallel shanks within a task** (only on a 16+ GiB GPU): edit the SBATCH
-  header to request a bigger card (e.g. `--gres=gpu:a100:1`) and append
-  `--max-parallel 4` to the Python invocation via `sbatch ... -- --max-parallel 4`.
+Three independent paths.  Keeping them straight avoids most submit-time
+failures:
 
-## Logs
+| Path | Points at | How it's resolved |
+|---|---|---|
+| **Data paths** — `raw_data_path`, `output_path` inside the YAML | Your data on `/ceph` | `{animal}` substituted per-animal at runtime.  Use **absolute** paths. |
+| **Repo path** — where `01_run_kilosort4.py` lives | `/nfs/nhome/live/$USER/Repos/luminose-npx-analysis` | `REPO_DIR` (set by `submit.sh`) → `$SLURM_SUBMIT_DIR` (set by `sbatch` to the submit dir) → script-dir fallback. |
+| **`CONFIG_FILE`** — passed in `--export` | Your edited config YAML | Pass an **absolute** path. |
 
-- SLURM stdout/stderr → `slurm/logs/ks4_<jobid>_<arrayidx>.{out,err}`
-- Pipeline log (rich, written by the Python script) →
-  `<output_path>/logs/run_kilosort4_<timestamp>.log` where `<output_path>`
-  is `config.output_path` resolved for the first animal in `config.animals`.
-- Per-shank Phy output → `<output_path>/<session>/<stream>/shank<N>/kilosort4/sorter_output/`
+**Why absolute everywhere?**  `sbatch` stages the batch script to
+`/var/lib/slurm/slurmd/.../slurm_script` and runs it from there.  Relative
+paths and `$0`-based directory tricks resolve against the spool dir, not
+your repo.  The wrapper handles this for you; with raw `sbatch`, submit
+from the repo root and use `$(pwd)/config.cluster.yml`.
 
-## Why one GPU per task (vs. one big multi-GPU job)
+## 5. Common tweaks
 
-- Easier to schedule on a busy queue — single-GPU tasks backfill quickly.
-- Sessions are independent, so no benefit to co-locating them on one node.
-- Each task already runs all 4 shanks serially on its single GPU at full
-  per-GPU VRAM, which is the safest configuration for the clustering OOM
-  mode (see the main README's troubleshooting section).
+| Goal | How |
+|---|---|
+| Use a different config | `./slurm/submit.sh path/to/config.yml`, or update `CONFIG_FILE=…` for raw `sbatch` |
+| Sort one session only | Add a `sessions:` filter to the config (see [`../how_to_run_in_slurm.md`](../how_to_run_in_slurm.md) §3), then submit normally — the array auto-sizes |
+| Re-sort completed shanks | Forward `--overwrite` — wrapper: `./slurm/submit.sh -- --overwrite`; raw: append after the `.sbatch` script name |
+| Parallel shanks per task | Edit `slurm/run_kilosort_array.sbatch` to request a bigger card (e.g. `--gres=gpu:a100:1`), then forward `--max-parallel 4` |
+| Submit one array index | `sbatch --array=1 …` instead of `0-N`, or filter via `sessions:` |
+
+## 6. Logs
+
+| File | Contents |
+|---|---|
+| `slurm/logs/ks4_<jobid>_<arrayidx>.{out,err}` | SLURM stdout/stderr — task header (node, GPU, config), tracebacks |
+| `<output_path>/logs/run_kilosort4_<ts>.log` | Pipeline log (rich-formatted, per-shank verdicts) |
+| `<output_path>/<session>/<stream>/shank<N>/kilosort4/sorter_output/` | Phy-compatible KS4 output |
+
+`<output_path>` is resolved for the **first animal** in `config.animals`.
+
+## 7. Why one GPU per task (not one big multi-GPU job)
+
+- Single-GPU tasks backfill quickly on a busy queue.
+- Sessions are independent — no benefit to co-locating them on one node.
+- Each task already saturates its GPU running 4 shanks serially at full
+  per-GPU VRAM — the safest configuration for the clustering OOM mode
+  (see the main `README.md` troubleshooting section).

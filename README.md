@@ -108,6 +108,11 @@ cp config.example.yml config.yml
 $EDITOR config.yml          # set animals, raw_data_path, output_path, slurm
 ```
 
+For SWC HPC, a tracked `config.cluster.yml` already lives in the repo root
+with `slurm: true` and `/ceph` paths — edit it in place; you don't need to
+copy from the example.  See [`how_to_run_in_slurm.md`](how_to_run_in_slurm.md)
+for the full cluster walkthrough.
+
 ### 3. Run the environment check
 
 ```bash

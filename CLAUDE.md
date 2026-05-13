@@ -15,8 +15,10 @@ acquired with Open Ephys Binary, sorted by **Kilosort4** via
 | `pipeline_config.py` | Config loader (`PipelineConfig`, `load_config`). Lightweight — no torch/SI imports. |
 | `00_check_environment.py` | Pre-flight: GPU/CUDA, package versions, data paths, session discovery. |
 | `01_run_kilosort4.py` | Main pipeline. Per-session preprocessing + per-shank Kilosort4 in isolated subprocesses. |
-| `slurm/run_kilosort_array.sbatch` | SBATCH wrapper: one array task per `(animal, session)`, one GPU per task. |
-| `config.example.yml` | Schema example. Always edit a copy, never commit `config.yml`. |
+| `slurm/run_kilosort_array.sbatch` | SBATCH wrapper: one array task per `(animal, session)`, one GPU per task. Resolves the repo root from `REPO_DIR` → `$SLURM_SUBMIT_DIR` → staged-script dir (last is wrong under SLURM, fallback only). |
+| `slurm/submit.sh` | Convenience wrapper around `sbatch` — counts `--list-tasks`, sizes `--array`, sets `REPO_DIR` and absolute `CONFIG_FILE` via `--export`. Forwarded args go after `--`. |
+| `config.example.yml` | Schema example with local-workstation defaults. Don't edit; treat as template. |
+| `config.cluster.yml` | Tracked cluster config — `slurm: true`, `/ceph` paths, edited in place. |
 | `pyproject.toml` | Single source of truth for runtime deps (spikeinterface, kilosort, torch, numpy, rich, pyyaml). Exposes `pipeline_config` as a py-module so `pip install -e .` works. |
 | `environment.yml` | Thin conda wrapper: builds the `spikesort` env (python 3.11, conda-forge) and runs `pip install -e .` against `pyproject.toml`. Same recipe local + SLURM. |
 

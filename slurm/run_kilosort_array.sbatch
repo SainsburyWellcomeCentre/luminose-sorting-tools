@@ -48,8 +48,20 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 source "${MAMBA_ROOT}/etc/profile.d/conda.sh"
 conda activate "${CONDA_ENV}"
 
-# ── Move to the repo root (parent of this script) ──────────────────────────
-cd "$(dirname "$(realpath "$0")")/.."
+# ── Move to the repo root ──────────────────────────────────────────────────
+# SLURM stages the batch script into its spool dir, so `realpath "$0"` does
+# NOT point at the script inside the repo when running under sbatch.
+# Prefer an explicit override, then $SLURM_SUBMIT_DIR (set by sbatch to the
+# directory you submitted from — submit from the repo root, as documented),
+# then the staged-script fallback (only correct outside SLURM).
+: "${REPO_DIR:=${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$(realpath "$0")")/.." && pwd)}}"
+
+if [[ ! -f "${REPO_DIR}/01_run_kilosort4.py" ]]; then
+    echo "REPO_DIR does not look like the repo root (no 01_run_kilosort4.py): ${REPO_DIR}" >&2
+    echo "Submit from the repo root, or pass REPO_DIR=/path/to/repo in --export." >&2
+    exit 1
+fi
+cd "${REPO_DIR}"
 
 # Resolve CONFIG_FILE relative to repo root if not absolute.
 if [[ "${CONFIG_FILE}" != /* ]]; then
