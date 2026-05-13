@@ -238,6 +238,32 @@ cd /nfs/nhome/live/$USER/Repos/luminose-npx-analysis
 
 Anything after `--` is forwarded to `01_run_kilosort4.py`.
 
+The wrapper also accepts pass-through SBATCH overrides for the resources
+people most often need to bump.  They go *before* the config and forward
+verbatim to `sbatch`, where they override the matching `#SBATCH` directive
+in `run_kilosort_array.sbatch` for *this submission only* — nothing
+edited on disk:
+
+```bash
+./slurm/submit.sh --time 48:00:00 config.cluster.yml          # longer wall-time
+./slurm/submit.sh --mem 128G config.cluster.yml               # more RAM
+./slurm/submit.sh --cpus-per-task 16 config.cluster.yml       # more CPUs
+./slurm/submit.sh --gres gpu:a100:1 config.cluster.yml        # bigger GPU
+./slurm/submit.sh --partition long config.cluster.yml         # different partition
+```
+
+Recognised flags: `--time` (`-t`), `--mem`, `--gres`, `--cpus-per-task`
+(`-c`), `--partition` (`-p`).  Both `--flag value` and `--flag=value` work.
+Combine overrides with `--`-forwarded Python args freely:
+
+```bash
+./slurm/submit.sh --gres gpu:a100:1 --time 48:00:00 \
+                  config.cluster.yml -- --max-parallel 4 --overwrite
+```
+
+For any sbatch option the wrapper doesn't expose (`--qos`, `--exclude`,
+`--nodelist`, …), drop down to raw `sbatch` — see §5.2.
+
 ### 5.2 Option B — raw `sbatch`
 
 ```bash
@@ -265,6 +291,19 @@ sbatch --export=ALL,CONFIG_FILE="$CONFIG_FILE" \
        --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --overwrite
 ```
 
+Any `sbatch` flag placed *before* the script name overrides the matching
+`#SBATCH` directive — same precedence rule the wrapper relies on, just
+without the convenience parsing:
+
+```bash
+sbatch --time=48:00:00 --mem=128G --gres=gpu:a100:1 --qos=long \
+       --export=ALL,CONFIG_FILE="$CONFIG_FILE" \
+       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --max-parallel 4
+```
+
+Use this form when you need an option the wrapper doesn't expose (`--qos`,
+`--exclude`, `--nodelist`, …).
+
 ### 5.3 Sort one (or a few) sessions only
 
 **Filter in the config (preferred, persistent).** Add a `sessions:` list
@@ -284,18 +323,32 @@ sbatch --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
 ### 5.4 Bigger GPU + parallel shanks
 
 The default SBATCH header asks for `--gres=gpu:1` (any GPU) and runs shanks
-serially. To run multiple shanks per task on a 16+ GiB card, edit the
-header and forward `--max-parallel`:
+serially. To run multiple shanks per task on a 16+ GiB card you need two
+things: a bigger GPU allocation, and `--max-parallel N` forwarded to the
+pipeline. The cleanest way to do both — without editing the script on
+disk — is via the wrapper's pass-through:
+
+```bash
+./slurm/submit.sh --gres gpu:a100:1 config.cluster.yml -- --max-parallel 4
+```
+
+Same idea with raw `sbatch`:
+
+```bash
+sbatch --gres=gpu:a100:1 \
+       --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
+       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --max-parallel 4
+```
+
+If the bigger card is the new baseline for everyone running this repo
+(not a one-off), edit `slurm/run_kilosort_array.sbatch` in place instead:
 
 ```bash
 # in slurm/run_kilosort_array.sbatch:
 #SBATCH --gres=gpu:a100:1
-
-# at submit (either path works):
-./slurm/submit.sh config.cluster.yml -- --max-parallel 4
-sbatch --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
-       --array=0-$((N - 1)) slurm/run_kilosort_array.sbatch --max-parallel 4
 ```
+
+Then submit normally and only forward `-- --max-parallel 4` per call.
 
 ---
 
@@ -529,14 +582,22 @@ sbatch --export=ALL,CONFIG_FILE=config.cluster.yml \
 
 Symptom: `sacct` shows `TIMEOUT`, the pipeline log stops mid-shank.
 
-Bump the wall-time in `slurm/run_kilosort_array.sbatch` (`#SBATCH --time=`)
-or override at submit:
+For a one-off bump, pass `--time` through the wrapper (or raw `sbatch`)
+— it overrides the `#SBATCH --time=` directive for this submission only:
 
 ```bash
+./slurm/submit.sh --time 48:00:00 config.cluster.yml
+
+# or, with raw sbatch:
 sbatch --time=48:00:00 \
-       --export=ALL,CONFIG_FILE=config.cluster.yml \
+       --export=ALL,CONFIG_FILE="$(pwd)/config.cluster.yml" \
        --array=0-2 slurm/run_kilosort_array.sbatch
 ```
+
+If 24 h is consistently too short for your workload, edit
+`#SBATCH --time=` in `slurm/run_kilosort_array.sbatch` to set a new
+baseline.  Same pattern applies to `--mem`, `--cpus-per-task`, and
+`--gres` — see §5.1 for the full list of pass-through flags.
 
 Long recordings on a small GPU running shanks serially can take 12–16 h;
 24 h is the default ceiling but isn't always enough.

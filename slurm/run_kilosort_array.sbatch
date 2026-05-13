@@ -15,6 +15,15 @@
 # Or for a single (animal, session) pair by index:
 #   sbatch --export=ALL,CONFIG_FILE=config.cluster.yml --array=0 slurm/run_kilosort_array.sbatch
 #
+# Resource overrides — the #SBATCH defaults below (--time, --mem, --gres,
+# --cpus-per-task, --partition) are the baseline for everyday runs.  To bump
+# any of them for a single submission without editing this file, pass the
+# flag at submit time:
+#   sbatch --time=48:00:00 --mem=128G --gres=gpu:a100:1 \
+#          --export=ALL,CONFIG_FILE=... --array=0-N slurm/run_kilosort_array.sbatch
+#   slurm/submit.sh --time 48:00:00 --mem 128G --gres gpu:a100:1 config.cluster.yml
+# CLI-level sbatch flags take precedence over the #SBATCH directives.  Edit
+# the directives in place only when the new value is the new baseline.
 # ============================================================================
 
 #SBATCH --job-name=ks4_lums
