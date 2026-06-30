@@ -1,4 +1,4 @@
-# LUMS0013 — Neuropixels Spike Sorting Pipeline
+# Neuropixels Spike Sorting Pipeline
 
 Spike sorting for Neuropixels 2.0 (4-shank, NP2013) recordings from the
 LUMS0013 luminose high-frequency go/no-go dataset, acquired with Open Ephys
