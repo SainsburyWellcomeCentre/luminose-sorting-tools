@@ -1,0 +1,34 @@
+# Default sorting parameters: the single source of truth the pipeline loads.
+# Do not edit for one-off changes. Copy only the keys you want to change into
+# your own file and point to it with `params_file:` in the run config or
+# `--params PATH`; it is deep-merged over this file. See README §10.
+
+kilosort4:
+  # Any key from SpikeInterface's Kilosort4Sorter.default_params() is
+  # accepted; unknown keys are rejected. Not set here on purpose:
+  #   cluster_downsampling, max_cluster_subset  → KS4 quality defaults apply
+  #   delete_recording_dat                      → run-config keep_recording_dat
+  torch_device: cuda
+  nblocks: 5                 # non-rigid drift blocks per shank (1 = rigid, 0 = off)
+  do_CAR: true
+  Th_universal: 9
+  Th_learned: 8
+  batch_size: 60000          # samples per batch (2 s at 30 kHz)
+  clear_cache: true          # free cached GPU memory between batches
+  save_extra_vars: false
+  use_binary_file: true      # write recording.dat in sorter_output/ and sort from it
+  skip_kilosort_preprocessing: false
+
+preprocessing:
+  phase_shift: true          # NP2.0 ADC multiplexing correction
+  bad_channels:              # kwargs for spikeinterface.preprocessing.detect_bad_channels
+    method: coherence+psd
+    seed: 42
+  bad_channel_filter:        # band-pass applied to a copy used only for detection
+    freq_min: 300
+    freq_max: 9000
+  min_good_channels: 10      # skip a shank with fewer good channels
+
+spikeinterface:              # parent-process I/O (bad-channel detection, reads)
+  n_jobs: null               # null → min(8, CPU count)
+  chunk_duration: 1s

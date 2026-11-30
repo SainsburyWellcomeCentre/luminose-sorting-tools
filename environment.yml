@@ -1,25 +1,9 @@
-# Conda/mamba environment for the Kilosort4 spike-sorting pipeline.
-#
-# Same recipe is used on local workstations and on the SWC HPC (SLURM).
-# All runtime deps live in pyproject.toml; this file just builds a conda
-# env with the right Python + pip and runs `pip install -e .` against it.
-#
-# Create:
-#   mamba env create -f environment.yml
-#   conda activate spikesort
-#
-# Update after dependency changes:
-#   mamba env update -f environment.yml --prune
-#
-# Remove and rebuild:
-#   conda env remove -n spikesort
-#   mamba env create -f environment.yml
-
-name: spikesort
-
+# DEPRECATED conda fallback, kept for one release. Use uv (README §3).
+# Does not use uv.lock; torch comes from PyPI's default CUDA build.
+#   mamba env create -f environment.yml && conda activate luminose-sorting-tools
+name: luminose-sorting-tools
 channels:
   - conda-forge
-
 dependencies:
   - python=3.11
   - pip

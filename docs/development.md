@@ -1,0 +1,127 @@
+# Development
+
+## Invariants
+
+Change these only when asked to explicitly. Mechanisms:
+[architecture.md](architecture.md).
+
+1. **Quality is never lowered by the pipeline.** `cluster_downsampling` and
+   `max_cluster_subset` are not in `sorting_params.default.yml`, so
+   Kilosort4's defaults apply on every attempt, including retries. If a user
+   sets them in a params file, that is logged as a user override. Do not
+   add a retry-tier constant that lowers them.
+2. **OOM retries at the same parameters, and only when they can help.** A
+   shank goes to the Layer 1 serial retry only if it shared its GPU when it
+   OOMed. It goes to the Layer 2 end-of-run retry only if free VRAM at the
+   failed attempt was below the startup baseline minus the tolerance.
+   Otherwise it is `failed`. The run never exits early on an OOM.
+3. **One sort per spawned subprocess, pinned to one GPU** with
+   `CUDA_VISIBLE_DEVICES`. `_SPAWN_LOCK` protects the env-var change. Never
+   run Kilosort4 in the parent process.
+4. **GPU slots come from per-GPU free VRAM** (`min_free_vram_gib`, default
+   10), not from total VRAM. `max_parallel > 0` is a user override; `1`
+   uses the GPU with most free VRAM.
+5. **Session lock** per `<session>/<stream>/`: created atomically, and
+   removed automatically only when it is from the same host and its PID is
+   dead.
+6. **Headless:** `QT_QPA_PLATFORM=offscreen`, `MPLBACKEND=Agg` and
+   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` are set with
+   `setdefault` at import time and exported by `slurm/_activate_env.sh`.
+   Without them Kilosort4's drift plots crash with a Qt/xcb error.
+7. **Exit 3** when any shank ends `failed`, but only after every session
+   has run.
+
+## Conventions
+
+- Both entry points take `-f/--file/--config`.
+- `pipeline_config.py` must stay importable without torch, and without
+  importing spikeinterface at module level. `--list-tasks` runs on login
+  nodes.
+- Warnings that must not pollute stdout go through `pc.warn` (stderr).
+- Sizes: bytes / 2**30, labelled GiB.
+- `clog(console_msg, log, file_msg=...)`: rich text to the terminal, plain
+  text to the log.
+- Sorting params: `sorting_params.default.yml` is the only source of
+  defaults. To add a new tunable, add it there and to the validators in
+  `pipeline_config.py`.
+- No machine paths, user names, node names, animal IDs or lab paths in the
+  tree. Use the placeholders `ANIMAL01`, `/path/to/project/...`,
+  `/ceph/<lab>/<project>/...`.
+- Git: the maintainer commits. Agents do not commit, push or add
+  attribution trailers.
+
+## Dependencies
+
+`pyproject.toml` is the only source; `uv.lock` is committed.
+
+```bash
+# edit pyproject.toml, then
+uv lock
+UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
+```
+
+- `spikeinterface`, `kilosort` and `neo` are pinned exactly. neo 0.14.5+
+  removed the `load_sync_channel` argument that SpikeInterface 0.104.3
+  still passes. Re-check the neo pin whenever SpikeInterface is bumped.
+- `six` is listed because SpikeInterface imports it when it reads Kilosort
+  results (`core_tools.read_python`) but does not declare it. Without `six`,
+  every sort ends `failed` after Kilosort4 has finished.
+- torch comes from the `pytorch-cu128` index (`[tool.uv.sources]`). To
+  target another CUDA build, change the index name and URL and run
+  `uv lock` again. The build must match the oldest NVIDIA driver in use
+  (`nvidia-smi` on a cluster GPU node).
+- `environment.yml` is a conda fallback for one release; delete it after that.
+
+## Tests
+
+```bash
+source ~/python_envs/luminose-sorting-tools/bin/activate   # uv sync installs the dev group
+pytest
+```
+
+The tests need no GPU and no data. They cover the session filter, run-config
+loading, params merging and validation, the disk estimate, GPU slot
+selection, the session lock, `GpuActivity`, the `params.py` rewrite, and
+`slurm/submit.sh` argument handling (with `sbatch` and `python` stubbed).
+There is no CI.
+
+## Manual verification checklist
+
+Run after changing pipeline code, with a run config outside the repo:
+
+1. `pytest`
+2. `python 00_check_environment.py -f <config>`
+3. `python 01_run_kilosort4.py -f <config> --list-tasks` (stdout: tasks only)
+4. `python 01_run_kilosort4.py -f <config> --dry-run`: bad-channel counts,
+   disk line
+5. A full sort of one session. Check: `preprocessing_report.json` (attempts,
+   `runs[]`), `params.py` has `dat_path = 'recording.dat'`, a rerun skips
+   the session and leaves the report unchanged, exit code 0.
+6. `curation.load_shank(<shank dir>)` returns a recording and a sorting;
+   `phylib.io.model.load_model(<params.py>)` loads.
+7. HPC: `slurm/submit.sh --check <config>`, then a one-session submission.
+
+## Keeping docs in sync
+
+- `README.md` (users), `docs/architecture.md` (how it works), this file
+  (rules), `AGENTS.md` (orientation). State each fact in one place and link
+  to it from the others.
+- When a CLI flag, config key, params section or `submit.sh` option
+  changes, update README §10 and the `--help` text together.
+- When OOM, GPU-slot, lock or disk logic changes, update architecture.md
+  and, if a rule changed, the invariants above.
+
+## Design history
+
+- **Retry tier walk removed.** Lowering `cluster_downsampling` /
+  `max_cluster_subset` after an OOM was replaced by deferred retries at the
+  same settings.
+- **Two instances sharing a GPU set** was the original cause of OOMs. The
+  per-session lock fixed it. The lock is now atomic and host-aware so it
+  also works across SLURM nodes.
+- **Total-VRAM auto rule replaced** by a per-GPU free-VRAM threshold. Total
+  VRAM across GPUs says nothing about whether one sort fits on one GPU.
+- **Futile retries skipped.** Layer 1 and Layer 2 run only when the failed
+  attempt had less VRAM available than the retry would have.
+- **`slurm:` config key removed.** SLURM is detected from `SLURM_JOB_ID`.
+- **conda/mamba replaced by uv** with a committed lock file.

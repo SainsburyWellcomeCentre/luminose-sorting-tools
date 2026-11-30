@@ -1,91 +1,15 @@
 #!/usr/bin/env python3
 """
-Kilosort4 spike sorting pipeline for Neuropixels 2.0 (4-shank) data.
+Kilosort4 spike sorting for multi-shank Neuropixels Open Ephys recordings.
 
-Configuration is loaded from a YAML or JSON file passed via -f/--file.  The
-config supplies the list of animals to sort, raw-data and output path
-templates (with `{animal}` substitution), and a `slurm` flag indicating
-whether the run is on the SWC HPC cluster or a local workstation.  See
-config.example.yml for the schema.
+Per session: load → phase_shift → per-shank bad-channel detection → one
+Kilosort4 sort per shank, each in a freshly spawned subprocess pinned to one
+GPU. Design and invariants: docs/architecture.md, docs/development.md.
+Usage: README.md, or `python 01_run_kilosort4.py --help`.
 
-Preprocessing applied before Kilosort4:
-  1. phase_shift — corrects NP2.0 TDM channel timing offsets (~1 sample / channel)
-  2. detect_bad_channels — run per shank (4 × 96 ch) to avoid cross-shank false positives;
-     coherence+psd flags 2–15% bad per shank when applied within each shank
-
-Kilosort4 handles internally: high-pass filter, CAR, whitening, drift correction.
-
-GPU isolation and parallelism:
-  Each shank's Kilosort4 sort runs in a freshly-spawned subprocess so the CUDA
-  context (and therefore all GPU allocations) is destroyed when the shank
-  finishes.  This prevents memory fragmentation from accumulating across shanks
-  on the 10 GiB RTX 3080, which was the cause of intermittent CUDA OOMs in
-  Kilosort4's clustering phase (`kmeans_plusplus` / `assign_iclust`).
-
-  Auto parallelism is VRAM-aware:
-    - total VRAM across all visible GPUs ≥ 16 GiB
-        → one concurrent slot per GPU (parallel across GPUs)
-    - total VRAM < 16 GiB
-        → single slot pinned to the GPU with the most free VRAM
-          (all shanks of a session sort fully serially)
-  `--max-parallel N` (any N > 0) overrides the small-GPU safety policy.
-
-Quality:
-  Quality-defining clustering parameters (cluster_downsampling,
-  max_cluster_subset) are NEVER reduced — first attempt and every retry
-  run at Kilosort4's recommended quality defaults.  When VRAM is the
-  problem, the pipeline reschedules the shank to run later with full
-  per-GPU VRAM, never lowers landmark counts.
-
-Deferred OOM retry — two layers, all at quality defaults:
-  Layer 1 (within-session serial retry).  If a shank OOMs in the
-    parallel pass, it is marked `oom_deferred`.  After the session's
-    ThreadPoolExecutor joins (so all other shanks have released their
-    VRAM), a serial retry runs on a pool slot with full per-GPU VRAM
-    available.
-  Layer 2 (cross-session retry).  If layer 1 still OOMs, the shank
-    stays `oom_deferred`.  After every other shank in the entire run
-    has finished, `cross_session_oom_retry()` polls for free VRAM,
-    picks the GPU with the most free memory, and retries each
-    remaining shank one last time with `final_attempt=True`.  The
-    free-VRAM target is the GPU's *startup baseline* (captured before
-    any sort began) minus a small tolerance — a percentage-of-total
-    target would be unrealistic on workstations whose desktop /
-    browser already holds ~0.5 GiB of foreign VRAM.  Wait timeout 30
-    min so the user has time to free the GPU manually if needed.
-  The script always continues to the next session/shank and never exits
-  early because of a CUDA OOM.  Only OOMs that persist through both
-  layers — i.e. the GPU genuinely cannot fit the shank at quality
-  defaults even with no co-tenants — appear as `failed` in the final
-  summary, with a message asking the user to re-run on a bigger GPU or
-  when more VRAM is available.
-
-Output layout (per animal, under config.output_path with {animal} substituted):
-  {output_path}/
-    {session}/{stream_folder}/
-      shank{n}/
-        bad_channels.json
-        kilosort4/
-          sorter_output/     ← Phy-compatible output (spike_times.npy, params.py, …)
-      preprocessing_report.json
-    logs/                    ← log dir lives under the first selected animal's
-      run_kilosort4_{timestamp}.log
-
-Usage (config-driven):
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --dry-run
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --overwrite
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --animal LUMS0013
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --session SESSION_NAME
-  conda run -n spikesort python 01_run_kilosort4.py -f config.yml --list-tasks
-
-Important:
-  Run only ONE instance of this script at a time.  Two concurrent instances
-  competing for the same GPU will cause CUDA OOM during Kilosort4's clustering
-  phase.  A per-session file lock (.sort.lock) detects and blocks duplicates.
+Exit codes: 0 ok · 1 setup error · 3 at least one shank ended `failed`.
 """
 
-import gc
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -97,152 +21,119 @@ import logging
 import multiprocessing as mp
 import pickle
 import queue as _queue
+import re
+import socket
+import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from pipeline_config import PipelineConfig, load_config, session_matches
-
-import numpy as np
-import torch
-
-import spikeinterface.core as si
-import spikeinterface.extractors as se
-import spikeinterface.preprocessing as sp
-import spikeinterface.sorters as ss
-
+from rich import box
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from rich import box
+
+import pipeline_config as pc
+from pipeline_config import GIB, PipelineConfig, fmt_gib, load_config
+
+# Heavy modules (torch, numpy, spikeinterface) are imported by
+# _import_heavy() so --list-tasks / --estimate-disk stay fast.
+torch = np = si = se = sp = ss = None
 
 
-# Configuration (animals, raw_data_path, output_path, slurm flag) is loaded
-# from a YAML / JSON file via -f/--file at the command line.  See
-# `pipeline_config.PipelineConfig` and `config.example.yml`.
+def _import_heavy() -> None:
+    global torch, np, si, se, sp, ss
+    import numpy as _np
+    import spikeinterface.core as _si
+    import spikeinterface.extractors as _se
+    import spikeinterface.preprocessing as _sp
+    import spikeinterface.sorters as _ss
+    import torch as _torch
+    torch, np, si, se, sp, ss = _torch, _np, _si, _se, _sp, _ss
 
-# SpikeInterface I/O parallelism for parent-side preprocessing (bad-channel
-# detection, recording reads).  The Kilosort4 sort itself runs in a spawned
-# subprocess that forces n_jobs=1 internally so the full 10 GiB VRAM is
-# available for the clustering phase.
-_N_IO_JOBS = min(8, os.cpu_count() or 4)
 
-# Total-VRAM threshold (sum across all visible CUDA devices) below which the
-# pipeline forces *fully serial* shank sorting in --max-parallel auto mode.
-# Two motivations:
-#   1. Concurrent shanks on a small individual card (≤10 GiB) would split
-#      VRAM and OOM during clustering.  Running shanks one-at-a-time keeps
-#      the full per-GPU VRAM available to each Kilosort4 sort.
-#   2. On multi-small-GPU rigs (e.g. 2× 8 GiB = 16 GiB total), each
-#      individual GPU still cannot fit a sort at quality defaults; even
-#      though the SlotPool would normally allocate one slot per GPU, here
-#      we serialize everything onto the GPU with the most free VRAM.
-# Quality is never reduced pre-emptively — clustering parameters stay at
-# Kilosort4's recommended defaults regardless of VRAM size.
-SMALL_GPU_TOTAL_VRAM_GIB = 16.0
-
-# Quality-first KS4 parameters.  cluster_downsampling and max_cluster_subset
-# are intentionally NOT set here so that Kilosort4's own defaults apply on
-# every attempt (cluster_downsampling=20, max_cluster_subset=25000) —
-# regardless of GPU size.  These defaults are KS4's recommended quality
-# setting; lowering them sacrifices unit-isolation quality and therefore
-# is never done by this pipeline, even reactively after an OOM.  When a
-# shank OOMs, the response is to reschedule it for later with full
-# per-GPU VRAM, not to reduce landmark counts.
-KS4_PARAMS = {
-    "torch_device":    "cuda",
-    "nblocks":         5,      # non-rigid drift (5 depth segments; 1=rigid, 0=none)
-    "do_CAR":          True,
-    "Th_universal":    9,
-    "Th_learned":      8,
-    "batch_size":      60000,  # samples / GPU batch (~2 s at 30 kHz)
-    "clear_cache":     True,   # flush GPU cache between batches to limit fragmentation
-    "save_extra_vars": False,
-    "use_binary_file": True,
-    "delete_recording_dat": True,
-    "skip_kilosort_preprocessing": False,
-}
-
-# Cross-session OOM retry: how long to wait for the target GPU to reach the
-# free-VRAM threshold before giving up on a deferred shank.  Generous by
-# design — by the time this runs, every other shank in the run has finished
-# and the only remaining VRAM consumers are foreign processes, so a long
-# wait gives the user time to free the GPU manually if needed.
-CROSS_SESSION_VRAM_WAIT_S = 1800.0  # 30 minutes
-
-# Tolerance below the per-GPU startup-baseline free VRAM that the cross-
-# session retry will accept as "ready to retry".  A hard percentage of
-# total VRAM (e.g. 95%) is unrealistic on a workstation with a display
-# server / browser holding ~0.5 GiB of foreign VRAM — wait_for_vram would
-# always time out without ever reaching it.  Instead we record free VRAM
-# at script startup (when no sort is running) as the per-host baseline,
-# and accept anything within this tolerance of that baseline.
+# Cross-session OOM retry (Layer 2): wait up to this long for the GPU to get
+# back within CROSS_SESSION_VRAM_TOLERANCE_GIB of its startup free VRAM.
+CROSS_SESSION_VRAM_WAIT_S = 1800.0
 CROSS_SESSION_VRAM_TOLERANCE_GIB = 0.3
-
 
 console = Console()
 
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 
+_LOG_FMT = logging.Formatter("%(asctime)s  %(levelname)-7s  %(message)s", "%Y-%m-%d %H:%M:%S")
+
+
 def setup_file_logger(log_path: Path) -> logging.Logger:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("ks4_pipeline")
     logger.setLevel(logging.INFO)
     fh = logging.FileHandler(log_path, mode="w", encoding="utf-8")
-    fh.setFormatter(logging.Formatter(
-        fmt="%(asctime)s  %(levelname)-7s  %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    ))
+    fh.setFormatter(_LOG_FMT)
     logger.addHandler(fh)
     return logger
 
 
+class session_log:
+    """Context manager: also write the logger's output to a per-session file."""
+
+    def __init__(self, log: logging.Logger, path: Path):
+        self.log, self.path = log, path
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handler = logging.FileHandler(self.path, mode="a", encoding="utf-8")
+        self.handler.setFormatter(_LOG_FMT)
+        self.log.addHandler(self.handler)
+        return self
+
+    def __exit__(self, *exc):
+        self.log.removeHandler(self.handler)
+        self.handler.close()
+
+
 def clog(console_msg: str, log: logging.Logger, file_msg: str = None, level: str = "info") -> None:
-    """Print to terminal (rich markup) and write plain text to log file."""
+    """Rich markup to the terminal, plain text to the log file."""
     getattr(log, level)(file_msg if file_msg is not None else console_msg)
     console.print(console_msg)
 
 
+def run_tag() -> str:
+    """Unique per process: simultaneous array tasks never share a log file."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if os.environ.get("SLURM_ARRAY_JOB_ID"):
+        return f"{ts}_job{os.environ['SLURM_ARRAY_JOB_ID']}_{os.environ.get('SLURM_ARRAY_TASK_ID', '0')}"
+    if os.environ.get("SLURM_JOB_ID"):
+        return f"{ts}_job{os.environ['SLURM_JOB_ID']}"
+    return f"{ts}_pid{os.getpid()}"
+
+
 # ── GPU helpers ────────────────────────────────────────────────────────────────
 
-def _clear_gpu() -> None:
-    """Collect Python garbage and flush CUDA cache before or between sorts."""
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+def gpu_free_total_gib(gpu_idx: int) -> tuple[float, float]:
+    free, total = torch.cuda.mem_get_info(device=gpu_idx)
+    return free / GIB, total / GIB
 
 
 def detect_gpus() -> list[dict]:
-    """Return one dict per CUDA device: {index, name, total_gib, free_gib}."""
+    """One dict per visible CUDA device: {index, name, total_gib, free_gib}."""
     if not torch.cuda.is_available():
         return []
-    devices = []
+    out = []
     for i in range(torch.cuda.device_count()):
-        props = torch.cuda.get_device_properties(i)
-        free, total = torch.cuda.mem_get_info(device=i)
-        devices.append({
-            "index":     i,
-            "name":      props.name,
-            "total_gib": total / 1e9,
-            "free_gib":  free  / 1e9,
-        })
-    return devices
+        free, total = gpu_free_total_gib(i)
+        out.append({"index": i, "name": torch.cuda.get_device_properties(i).name,
+                    "total_gib": total, "free_gib": free})
+    return out
 
 
 class GpuSlotPool:
-    """Thread-safe pool of GPU indices.
-
-    Each slot represents a permission to run one Kilosort4 subprocess on the
-    given GPU.  `acquire()` blocks until a slot is free; `release()` returns
-    one.  By default we create one slot per detected GPU, which keeps each
-    sort fully isolated to its own VRAM (no quality compromise).  If the user
-    requests more slots than GPUs, slots are round-robined across GPUs and
-    multiple shanks may share a GPU — only safe on big-VRAM cards.
-    """
+    """Thread-safe pool of GPU indices; one slot = one concurrent sort."""
 
     def __init__(self, slots: list[int]):
         if not slots:
@@ -257,7 +148,7 @@ class GpuSlotPool:
 
     @property
     def gpu_indices(self) -> list[int]:
-        return list(dict.fromkeys(self._slots))  # unique, preserve order
+        return list(dict.fromkeys(self._slots))
 
     def acquire(self) -> int:
         with self._cv:
@@ -271,1218 +162,879 @@ class GpuSlotPool:
             self._cv.notify()
 
 
-def build_gpu_pool(max_parallel: int) -> tuple["GpuSlotPool", str]:
-    """Construct a GpuSlotPool sized to the available GPUs.
+class GpuActivity:
+    """Tracks overlapping sorts per GPU so an OOM can be classified as 'had a
+    sibling on this GPU' (a serial retry can help) or not (decision 1)."""
 
-    max_parallel = 0 → auto:
-        - If total VRAM across all visible GPUs ≥ SMALL_GPU_TOTAL_VRAM_GIB,
-          allocate one slot per detected GPU (parallel across GPUs).
-        - Else (small total VRAM): force a single slot, pinned to the GPU
-          with the most free VRAM, so all shanks sort fully serially.
-    max_parallel > 0 → user override: that many slots, round-robined across
-        GPUs (oversubscribes a GPU if max_parallel > #GPUs).  No VRAM
-        safety check — the user has explicitly opted in.
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active: dict[int, list[dict]] = {}
 
-    Returns the pool and a short human-readable note describing the policy
-    choice (used in the startup banner / log).
-    """
-    n_gpus = torch.cuda.device_count()
-    if n_gpus == 0:
-        raise RuntimeError("No CUDA devices available")
+    def start(self, gpu_idx: int) -> dict:
+        token = {"gpu": gpu_idx, "shared": False}
+        with self._lock:
+            peers = self._active.setdefault(gpu_idx, [])
+            if peers:
+                token["shared"] = True
+                for t in peers:
+                    t["shared"] = True
+            peers.append(token)
+        return token
 
-    if max_parallel > 0:
-        slots = [i % n_gpus for i in range(max_parallel)]
-        note = f"user override: --max-parallel {max_parallel}"
-        return GpuSlotPool(slots), note
-
-    devices = detect_gpus()
-    total_vram_gib = sum(d["total_gib"] for d in devices)
-
-    if total_vram_gib < SMALL_GPU_TOTAL_VRAM_GIB:
-        # Pin the single slot to the GPU with the most free VRAM.
-        best = max(devices, key=lambda d: d["free_gib"])
-        slots = [best["index"]]
-        note = (
-            f"auto (small-GPU policy): total VRAM {total_vram_gib:.1f} GiB "
-            f"< {SMALL_GPU_TOTAL_VRAM_GIB:.0f} GiB threshold → forcing serial "
-            f"sort on GPU {best['index']}"
-        )
-    else:
-        slots = list(range(n_gpus))
-        note = (
-            f"auto: total VRAM {total_vram_gib:.1f} GiB "
-            f"≥ {SMALL_GPU_TOTAL_VRAM_GIB:.0f} GiB threshold → one slot per GPU"
-        )
-    return GpuSlotPool(slots), note
+    def stop(self, token: dict) -> None:
+        with self._lock:
+            peers = self._active.get(token["gpu"], [])
+            self._active[token["gpu"]] = [t for t in peers if t is not token]
 
 
-# Serializes Process.start() across threads so that the per-spawn manipulation
-# of CUDA_VISIBLE_DEVICES (which the spawn_target inherits at fork time) is
-# atomic w.r.t. other threads launching their own subprocesses.
+# Serializes Process.start() so the per-spawn CUDA_VISIBLE_DEVICES change is
+# atomic with respect to peer threads spawning their own sorts.
 _SPAWN_LOCK = threading.Lock()
 
 
 def _pick_gpu_with_most_free_vram() -> tuple[int, float, float]:
-    """Return (gpu_idx, free_gib, total_gib) for the GPU with the most free VRAM."""
-    best_idx, best_free, best_total = 0, -1.0, 0.0
-    for i in range(torch.cuda.device_count()):
-        free, total = torch.cuda.mem_get_info(device=i)
-        if free / 1e9 > best_free:
-            best_idx, best_free, best_total = i, free / 1e9, total / 1e9
-    return best_idx, best_free, best_total
+    best = max(range(torch.cuda.device_count()), key=lambda i: gpu_free_total_gib(i)[0])
+    return (best, *gpu_free_total_gib(best))
 
 
-def wait_for_vram(
-    gpu_idx: int,
-    min_free_gib: float,
-    log: logging.Logger,
-    timeout_s: float = 600.0,
-    poll_interval_s: float = 15.0,
-) -> float:
-    """Poll until GPU `gpu_idx` reports at least `min_free_gib` GiB free, or timeout.
-
-    Returns the free VRAM (GiB) at exit.  Logs each poll attempt.  Used by the
-    cross-session deferred-OOM retry pass to make sure we retry only once
-    transient VRAM holders (driver scratch, lingering CUDA contexts, foreign
-    processes) have released as much memory as they will release.
-    """
+def wait_for_vram(gpu_idx: int, min_free_gib: float, log: logging.Logger,
+                  timeout_s: float, poll_interval_s: float = 15.0) -> float:
+    """Poll until `gpu_idx` has ≥ `min_free_gib` free or timeout; return free GiB."""
     deadline = time.monotonic() + timeout_s
     last_logged = -1.0
     while True:
-        free_b, total_b = torch.cuda.mem_get_info(device=gpu_idx)
-        free_gib = free_b / 1e9
+        free_gib, _ = gpu_free_total_gib(gpu_idx)
         if free_gib >= min_free_gib:
             return free_gib
         if time.monotonic() >= deadline:
-            log.warning(
-                f"  VRAM wait timeout on GPU {gpu_idx}: {free_gib:.1f} GiB free "
-                f"(needed {min_free_gib:.1f} GiB); proceeding anyway"
-            )
+            log.warning(f"  VRAM wait timeout on GPU {gpu_idx}: {free_gib:.1f} GiB free "
+                        f"(target {min_free_gib:.1f} GiB); proceeding anyway")
             return free_gib
-        # Log only when free VRAM changes meaningfully, to keep the log readable.
         if abs(free_gib - last_logged) >= 0.1:
-            log.info(
-                f"  Waiting for VRAM on GPU {gpu_idx}: {free_gib:.1f} GiB free, "
-                f"need {min_free_gib:.1f} GiB; sleeping {poll_interval_s:.0f}s"
-            )
+            log.info(f"  Waiting for VRAM on GPU {gpu_idx}: {free_gib:.1f} GiB free, "
+                     f"target {min_free_gib:.1f} GiB; sleeping {poll_interval_s:.0f}s")
             last_logged = free_gib
         time.sleep(poll_interval_s)
 
 
-def cross_session_oom_retry(
-    all_results: list[dict],
-    log: logging.Logger,
-    gpu_free_baseline_gib: dict[int, float],
-) -> None:
-    """Final retry pass for shanks that stayed `oom_deferred` after their
-    own session's serial retry.
+# ── Run context ────────────────────────────────────────────────────────────────
 
-    By the time this runs, every other shank in the entire run has finished,
-    every sort subprocess has exited, and the GPU(s) are at maximum-possible
-    free VRAM.  Each deferred shank is retried in turn on the GPU with the
-    most free VRAM, after waiting up to CROSS_SESSION_VRAM_WAIT_S for the
-    card to return to within CROSS_SESSION_VRAM_TOLERANCE_GIB of its
-    *startup baseline* free VRAM (`gpu_free_baseline_gib[gpu_idx]`).  The
-    baseline is captured at script startup before any sort runs, so it
-    naturally reflects whatever desktop / browser / driver overhead exists
-    on this host — much more realistic than a hard percentage of total VRAM.
+@dataclass
+class RunContext:
+    cfg:          PipelineConfig
+    log:          logging.Logger
+    params:       dict                    # effective merged sorting params
+    ks4_params:   dict                    # what is passed to run_sorter
+    gpu_pool:     GpuSlotPool
+    baseline_gib: dict[int, float]        # startup free VRAM per GPU
+    dry_run:      bool
+    overwrite:    bool
+    tag:          str
+    provenance:   dict
+    activity:     GpuActivity = field(default_factory=GpuActivity)
 
-    The retry uses the same quality-default KS4_PARAMS — clustering
-    parameters are never reduced.  `final_attempt=True` is passed so a
-    persistent OOM here is finally recorded as `failed` (with a "re-run
-    when more VRAM is available" message) rather than deferred again,
-    guaranteeing the pass terminates.
-
-    `all_results` is mutated in place: deferred entries are replaced with the
-    new outcome (`completed` or `failed`).
-    """
-    deferred_idx = [
-        i for i, r in enumerate(all_results)
-        if r.get("status") == "oom_deferred" and r.get("_retry_ctx")
-    ]
-    if not deferred_idx:
-        return
-
-    console.print()
-    console.rule("[bold yellow]Cross-session OOM retry pass[/bold yellow]")
-    log.info("")
-    log.info("─" * 78)
-    log.info(f"Cross-session OOM retry pass — {len(deferred_idx)} shank(s) still deferred")
-    log.info("─" * 78)
-
-    for n, idx in enumerate(deferred_idx, start=1):
-        r   = all_results[idx]
-        ctx = r["_retry_ctx"]
-        sid = r["shank"]
-        sname_short = r["session_name"].replace("LUMS0013_luminose_hf_goNogo_", "")
-
-        gpu_idx, free_gib, total_gib = _pick_gpu_with_most_free_vram()
-        # Per-GPU target: return to within tolerance of the startup baseline
-        # for *this* GPU.  Falls back to (total - 0.5 GiB) if for some reason
-        # the picked GPU wasn't in the baseline dict (shouldn't happen).
-        baseline = gpu_free_baseline_gib.get(gpu_idx, total_gib - 0.5)
-        min_free_target = max(0.0, baseline - CROSS_SESSION_VRAM_TOLERANCE_GIB)
-        clog(
-            f"  [cyan]Retry {n}/{len(deferred_idx)}[/cyan]  ·  "
-            f"{sname_short} / shank {sid}  →  picked GPU {gpu_idx} "
-            f"[dim]({free_gib:.1f}/{total_gib:.1f} GiB free, "
-            f"target ≥ {min_free_target:.1f} GiB)[/dim]",
-            log,
-            file_msg=f"  Retry {n}/{len(deferred_idx)}: {r['session_name']} / shank {sid} "
-            f"on GPU {gpu_idx} ({free_gib:.1f}/{total_gib:.1f} GiB free, "
-            f"target ≥ {min_free_target:.1f} GiB; baseline {baseline:.1f} GiB)",
-        )
-        free_gib = wait_for_vram(
-            gpu_idx, min_free_target, log,
-            timeout_s=CROSS_SESSION_VRAM_WAIT_S,
-        )
-        clog(
-            f"    [dim]VRAM ready: {free_gib:.1f} GiB free on GPU {gpu_idx}[/dim]",
-            log, file_msg=f"  VRAM ready: {free_gib:.1f} GiB free on GPU {gpu_idx}",
-        )
-
-        new_summary = sort_shank(
-            shank_id=sid,
-            shank_rec=ctx["shank_rec"],
-            bad_info=ctx["bad_info"],
-            output_dir=ctx["output_dir"],
-            session_name=ctx["session_name"],
-            dry_run=ctx["dry_run"],
-            overwrite=True,
-            log=log,
-            gpu_idx=gpu_idx,
-            final_attempt=True,
-        )
-        # Don't carry the retry context past this point: it pins recording
-        # references and we're done with them.
-        new_summary.pop("_retry_ctx", None)
-        all_results[idx] = new_summary
-
-
-# ── Session / stream discovery ─────────────────────────────────────────────────
-
-def discover_sessions(
-    npx_root: Path,
-    animal: str,
-    session_filters: list[str] | None = None,
-    *,
-    path_is_shared: bool = False,
-) -> list[dict]:
-    """
-    Walk `npx_root`, return one dict per Neuropixels stream belonging to
-    `animal`.  Discovers the PXI slot name dynamically (it differs between
-    sessions).
-
-    When `path_is_shared` is True (the config's raw_data_path template did
-    not contain `{animal}`), restricts to session folders whose name starts
-    with `f"{animal}_"` so multi-animal configs don't re-process the same
-    sessions under each animal.
-
-    `session_filters`: optional list of rules; each rule is either a
-    `YYYY-MM-DD` date (substring match) or a full session folder name
-    (exact match).  An empty or None list disables filtering.
-    """
-    jobs = []
-    if not npx_root.exists():
-        return jobs
-    filters = session_filters or []
-    for session_dir in sorted(npx_root.iterdir()):
-        if not session_dir.is_dir():
-            continue
-        if path_is_shared and not (
-            session_dir.name.startswith(f"{animal}_") or session_dir.name == animal
-        ):
-            continue
-        if not session_matches(session_dir.name, filters):
-            continue
-
-        record_node = next(session_dir.glob("Record Node *"), None)
-        if record_node is None:
-            continue
-
-        try:
-            streams, _ = se.get_neo_streams("openephysbinary", str(record_node))
-        except Exception:
-            continue
-
-        for stream_name in streams:
-            if "Neuropix" not in stream_name:
-                continue
-            stream_folder = stream_name.split("#")[1]
-            jobs.append({
-                "animal":          animal,
-                "session_name":    session_dir.name,
-                "record_node_dir": str(record_node),
-                "stream_name":     stream_name,
-                "stream_folder":   stream_folder,
-            })
-    return jobs
+    @property
+    def min_good_channels(self) -> int:
+        return int(self.params["preprocessing"].get("min_good_channels", 10))
 
 
 # ── Bad channel detection ──────────────────────────────────────────────────────
 
-def detect_bad_channels_per_shank(rec_ps: si.BaseRecording, log: logging.Logger) -> dict[str, dict]:
-    """
-    Detect bad channels within each shank's 96 channels independently.
-    Uses a bandpass-filtered copy for detection only; the phase-shifted
-    unfiltered recording (rec_ps) is passed to Kilosort4 so it can apply
-    its own filtering pipeline.
-
-    Returns a dict keyed by shank_id with n_total, n_bad, method, channels.
-    """
-    rec_hpf = sp.bandpass_filter(rec_ps, freq_min=300, freq_max=9000)
+def detect_bad_channels_per_shank(rec_ps, ctx: RunContext) -> dict[str, dict]:
+    """Per-shank detection on a band-passed copy; `rec_ps` itself goes to KS4
+    unfiltered. Returns {shank_id: {n_total, n_bad, method, channels}}."""
+    pp = ctx.params["preprocessing"]
+    filt = pp.get("bad_channel_filter") or {}
+    bc_kwargs = dict(pp.get("bad_channels") or {})
+    method = bc_kwargs.get("method", "coherence+psd")
+    rec_hpf = sp.bandpass_filter(rec_ps, freq_min=filt.get("freq_min", 300),
+                                 freq_max=filt.get("freq_max", 9000))
     result = {}
     for shank_id, shank_rec in rec_hpf.split_by("group").items():
-        ch_ids  = shank_rec.get_channel_ids()
+        ch_ids = shank_rec.get_channel_ids()
         n_total = len(ch_ids)
-
-        bad_ids, all_labels = sp.detect_bad_channels(
-            shank_rec, method="coherence+psd", seed=42,
-        )
-
-        label_by_id = dict(zip(ch_ids, all_labels))
-        bad_ch_map  = {str(ch): str(label_by_id[ch]) for ch in bad_ids}
+        bad_ids, labels = sp.detect_bad_channels(shank_rec, **bc_kwargs)
+        label_by_id = dict(zip(ch_ids, labels))
         result[str(shank_id)] = {
             "n_total":  n_total,
             "n_bad":    len(bad_ids),
-            "method":   "coherence+psd",
-            "channels": bad_ch_map,
+            "method":   method,
+            "channels": {str(ch): str(label_by_id[ch]) for ch in bad_ids},
         }
-
         n_bad = len(bad_ids)
         ids_str = ", ".join(str(x) for x in bad_ids[:6])
         if n_bad > 6:
             ids_str += f"  [dim](+{n_bad - 6} more)[/dim]"
-        bar_filled = round(n_bad / n_total * 20)
-        bar = "[red]" + "■" * bar_filled + "[/red]" + "[dim]" + "□" * (20 - bar_filled) + "[/dim]"
-        pct = f"{n_bad / n_total * 100:.0f}%"
+        filled = round(n_bad / n_total * 20)
+        bar = "[red]" + "■" * filled + "[/red][dim]" + "□" * (20 - filled) + "[/dim]"
         clog(
-            f"      Shank [bold]{shank_id}[/bold]  [{bar}] {n_bad:2d}/{n_total} ({pct:>3s}) bad"
-            + (f"  ···  [dim]{ids_str}[/dim]" if n_bad > 0 else "  ···  [green]all good[/green]"),
-            log,
+            f"      Shank [bold]{shank_id}[/bold]  [{bar}] {n_bad:2d}/{n_total} "
+            f"({n_bad / n_total * 100:>3.0f}%) bad"
+            + (f"  ···  [dim]{ids_str}[/dim]" if n_bad else "  ···  [green]all good[/green]"),
+            ctx.log,
             file_msg=f"    Shank {shank_id}: {n_bad}/{n_total} bad channels"
-            + (f" — {', '.join(str(x) for x in bad_ids)}" if n_bad > 0 else " — none"),
+            + (f" — {', '.join(str(x) for x in bad_ids)}" if n_bad else " — none"),
         )
     return result
 
 
-# ── Sorting helpers ────────────────────────────────────────────────────────────
+# ── Sorting subprocess ─────────────────────────────────────────────────────────
 
 _OOM_MARKERS = ("out of memory", "outofmemoryerror", "cuda oom", "cudamalloc")
 
 
 def _looks_like_oom(text: str) -> bool:
     text = (text or "").lower()
-    return any(marker in text for marker in _OOM_MARKERS)
+    return any(m in text for m in _OOM_MARKERS)
 
 
-def _sort_subprocess_target(rec_pickle: bytes, ks_out_str: str, params: dict, q) -> None:
-    """Run Kilosort4 inside a freshly-spawned subprocess.
-
-    Each subprocess gets its own CUDA context, so when it exits all GPU memory
-    (including any fragmentation accumulated during the sort) is fully
-    reclaimed.  The result — success or failure with an OOM flag — is sent back
-    via a multiprocessing.Queue.
-    """
-    # spawn() inherits parent env vars on Linux but be explicit so the
-    # subprocess is robust to being launched in other contexts too.
+def _sort_subprocess_target(rec_pickle: bytes, ks_out_str: str, params: dict,
+                            chunk_duration: str, q) -> None:
+    """Run Kilosort4 in a spawned child; its CUDA context dies with it."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("MPLBACKEND", "Agg")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
     import traceback as _tb
     try:
         import spikeinterface.core as _si
         import spikeinterface.sorters as _ss
-        # Single-threaded I/O inside the sort subprocess: extra loky workers
-        # would each create their own CUDA context and steal VRAM from KS4.
-        _si.set_global_job_kwargs(n_jobs=1, chunk_duration="1s", progress_bar=True)
+        # n_jobs=1: extra workers would each open a CUDA context and steal VRAM.
+        _si.set_global_job_kwargs(n_jobs=1, chunk_duration=chunk_duration, progress_bar=True)
         rec = pickle.loads(rec_pickle)
-        sorting = _ss.run_sorter(
-            "kilosort4",
-            rec,
-            folder=ks_out_str,
-            remove_existing_folder=True,
-            verbose=True,
-            **params,
-        )
+        sorting = _ss.run_sorter("kilosort4", rec, folder=ks_out_str,
+                                 remove_existing_folder=True, verbose=True, **params)
         q.put({"status": "ok", "n_units": len(sorting.get_unit_ids())})
     except BaseException as exc:
         tb_str = _tb.format_exc()
-        is_oom = _looks_like_oom(f"{type(exc).__name__} {exc} {tb_str}")
         q.put({
-            "status":    "oom" if is_oom else "fail",
+            "status":    "oom" if _looks_like_oom(f"{type(exc).__name__} {exc} {tb_str}") else "fail",
             "error":     f"{type(exc).__name__}: {exc}",
             "traceback": tb_str,
         })
 
 
-def _run_sorter_isolated(
-    rec: si.BaseRecording,
-    ks_out: Path,
-    params: dict,
-    gpu_idx: int,
-) -> dict:
-    """Spawn a subprocess pinned to one physical GPU and run Kilosort4 inside.
-
-    The child sees only the assigned GPU (via CUDA_VISIBLE_DEVICES set in the
-    parent at spawn time).  `torch_device="cuda"` therefore routes to that
-    GPU and "cuda:0" inside the child means the same physical device.
-
-    Returned dict keys:
-      status:    "ok" | "oom" | "fail"
-      n_units:   set on success
-      error:     short error message on failure
-      traceback: full traceback string on failure
-    """
+def _run_sorter_isolated(rec, ks_out: Path, params: dict, gpu_idx: int, chunk_duration: str) -> dict:
+    """Spawn a child that sees only `gpu_idx` (as cuda:0) and sort in it."""
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    rec_pickle = pickle.dumps(rec)
-    proc = ctx.Process(
-        target=_sort_subprocess_target,
-        args=(rec_pickle, str(ks_out), params, q),
-    )
-
-    # Spawn captures the parent's env at the moment Process.start() is called.
-    # Lock so concurrent threads pinning to different GPUs don't clobber each
-    # other's CUDA_VISIBLE_DEVICES between the set and the start.  The lock
-    # is released before .join() so the (long-running) sort does not block
-    # other shanks from being spawned.
+    proc = ctx.Process(target=_sort_subprocess_target,
+                       args=(pickle.dumps(rec), str(ks_out), params, chunk_duration, q))
     with _SPAWN_LOCK:
-        prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        prev = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
         try:
             proc.start()
         finally:
-            if prev_cvd is None:
+            if prev is None:
                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)
             else:
-                os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
-
+                os.environ["CUDA_VISIBLE_DEVICES"] = prev
     proc.join()
-
     try:
         return q.get_nowait()
     except _queue.Empty:
-        return {
-            "status":    "fail",
-            "error":     f"sort subprocess exited (code={proc.exitcode}) without returning a result",
-            "traceback": "",
-        }
+        return {"status": "fail", "traceback": "",
+                "error": f"sort subprocess exited (code={proc.exitcode}) without a result"}
 
 
-def _sort_complete(ks_out: Path) -> bool:
-    """True if a previous sort finished successfully.
+_DAT_PATH_RE = re.compile(r"^dat_path\s*=.*$", re.MULTILINE)
 
-    SpikeInterface ≥0.101 writes Phy files into sorter_output/; older versions
-    wrote them directly into the output folder.  Check both locations.
-    """
-    return (
-        (ks_out / "sorter_output" / "spike_times.npy").exists()
-        or (ks_out / "spike_times.npy").exists()
-    )
+
+def make_dat_path_relative(sorter_output: Path) -> bool:
+    """Point params.py at the sibling recording.dat by relative path, so the
+    folder stays openable in Phy after it is moved or mounted elsewhere
+    (phylib resolves dat_path relative to params.py)."""
+    params_py = sorter_output / "params.py"
+    if not (params_py.is_file() and (sorter_output / "recording.dat").is_file()):
+        return False
+    text = params_py.read_text()
+    new = _DAT_PATH_RE.sub("dat_path = 'recording.dat'", text, count=1)
+    if new != text:
+        params_py.write_text(new)
+    return True
 
 
 # ── Per-shank sorting ──────────────────────────────────────────────────────────
 
-def sort_shank(
-    shank_id: str,
-    shank_rec: si.BaseRecording,
-    bad_info: dict,
-    output_dir: Path,
-    session_name: str,
-    dry_run: bool,
-    overwrite: bool,
-    log: logging.Logger,
-    gpu_idx: int,
-    final_attempt: bool = False,
-) -> dict:
-    """
-    Sort one shank with Kilosort4 on the GPU specified by `gpu_idx`:
-      1. Skip if output exists (--overwrite to force).
-      2. Drop bad channels; abort if fewer than 10 good channels remain.
-      3. Write bad_channels.json.
-      4. Log available VRAM on the assigned GPU, then run Kilosort4 in an
-         isolated subprocess pinned to that GPU via CUDA_VISIBLE_DEVICES.
-         The sort always runs at KS4's recommended clustering quality
-         defaults; clustering parameters are never lowered to fit a small
-         card.
+def sort_shank(ctx: RunContext, shank_id: str, shank_rec, bad_info: dict, output_dir: Path,
+               session_name: str, gpu_idx: int, overwrite: bool,
+               final_attempt: bool = False, prior: dict | None = None) -> dict:
+    """Sort one shank on `gpu_idx` at the configured (quality-default) params.
 
-    On CUDA OOM:
-      - `final_attempt=False` (default — first / parallel / serial pass):
-        mark the shank `oom_deferred` so a later pass with more free VRAM
-        can retry it at the same quality defaults.  No in-attempt retry
-        and no quality reduction.
-      - `final_attempt=True` (cross-session retry pass): mark `failed`.
-        At that point every other shank in the run has finished and the
-        cross-session pass already waited for VRAM to free, so a
-        persistent OOM means the GPU genuinely cannot fit this shank at
-        quality defaults — the failure message asks the user to re-run
-        with more VRAM available.
-    Non-OOM exceptions are always recorded as `failed` immediately
-    regardless of `final_attempt`.
+    OOM handling (decision 1; never lowers quality):
+      * shared GPU at the time       → `oom_deferred`, Layer 1 (serial retry) eligible
+      * alone, free VRAM ≈ baseline  → `failed` (a retry cannot have more VRAM)
+      * alone, free VRAM < baseline  → `oom_deferred`, Layer 2 only
+      * final_attempt                → `failed`
     """
-    ks_out   = output_dir / "kilosort4"
+    log = ctx.log
+    ks_out = output_dir / "kilosort4"
     bad_json = output_dir / "bad_channels.json"
-    n_bad    = bad_info["n_bad"]
-    n_total  = bad_info["n_total"]
-    n_good   = n_total - n_bad
+    n_bad, n_total = bad_info["n_bad"], bad_info["n_total"]
+    n_good = n_total - n_bad
 
-    summary = {
-        "session_name": session_name,
-        "shank":        shank_id,
-        "n_total_ch":   n_total,
-        "n_bad_ch":     n_bad,
-        "n_good_ch":    n_good,
-        "status":       None,
-        "n_units":      None,
-        "ks4_output":   str(ks_out),
+    summary = dict(prior or {}) or {
+        "session_name": session_name, "shank": shank_id, "n_total_ch": n_total,
+        "n_bad_ch": n_bad, "n_good_ch": n_good, "status": None, "n_units": None,
+        "ks4_output": str(ks_out), "attempts": [],
     }
+    summary.pop("_retry", None)
+    summary["attempts"] = list(summary.get("attempts", []))
 
-    if _sort_complete(ks_out) and not overwrite:
-        clog(
-            f"      [yellow]SKIP[/yellow] Shank {shank_id} — output exists (use --overwrite to redo)",
-            log, file_msg=f"    Shank {shank_id}: skipped — output already exists",
-        )
+    if pc.shank_complete(output_dir) and not overwrite:
+        clog(f"      [yellow]SKIP[/yellow] Shank {shank_id} — output exists (use --overwrite to redo)",
+             log, file_msg=f"    Shank {shank_id}: skipped — output already exists")
+        if ctx.cfg.keep_recording_dat:
+            make_dat_path_relative(ks_out / "sorter_output")   # idempotent
         summary["status"] = "skipped_existing"
         return summary
 
-    bad_ids_set = set(bad_info["channels"].keys())
-    good_ch_ids = [ch for ch in shank_rec.get_channel_ids() if str(ch) not in bad_ids_set]
-
-    if len(good_ch_ids) < 10:
-        clog(
-            f"      [red]SKIP[/red] Shank {shank_id} — only {len(good_ch_ids)} good channels",
-            log, file_msg=f"    Shank {shank_id}: skipped — too few good channels ({len(good_ch_ids)})",
-            level="warning",
-        )
-        summary["status"] = "skipped_too_few_channels"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        bad_json.write_text(json.dumps(bad_info, indent=2))
-        return summary
-
+    bad_set = set(bad_info["channels"])
+    good_ch_ids = [ch for ch in shank_rec.get_channel_ids() if str(ch) not in bad_set]
     output_dir.mkdir(parents=True, exist_ok=True)
     bad_json.write_text(json.dumps(bad_info, indent=2))
 
-    if dry_run:
-        clog(
-            f"      [dim]Shank {shank_id}  →  {n_good}/{n_total} channels  [DRY RUN][/dim]",
-            log, file_msg=f"    Shank {shank_id}: {n_good}/{n_total} channels ready — dry-run",
-        )
+    if len(good_ch_ids) < ctx.min_good_channels:
+        clog(f"      [red]SKIP[/red] Shank {shank_id} — only {len(good_ch_ids)} good channels",
+             log, level="warning",
+             file_msg=f"    Shank {shank_id}: skipped — too few good channels ({len(good_ch_ids)})")
+        summary["status"] = "skipped_too_few_channels"
+        return summary
+
+    if ctx.dry_run:
+        clog(f"      [dim]Shank {shank_id}  →  {n_good}/{n_total} channels  [DRY RUN][/dim]",
+             log, file_msg=f"    Shank {shank_id}: {n_good}/{n_total} channels ready — dry-run")
         summary["status"] = "dry_run"
         return summary
 
-    shank_clean = shank_rec.select_channels(good_ch_ids) if n_bad > 0 else shank_rec
+    shank_clean = shank_rec.select_channels(good_ch_ids) if n_bad else shank_rec
+    token = ctx.activity.start(gpu_idx)
+    free_gib, total_gib = gpu_free_total_gib(gpu_idx)
+    if free_gib < ctx.cfg.min_free_vram_gib:
+        clog(f"      [yellow]WARN[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  only "
+             f"{free_gib:.1f} GiB free (< min_free_vram_gib {ctx.cfg.min_free_vram_gib:g})",
+             log, level="warning",
+             file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): WARNING — {free_gib:.1f} GiB free before sort")
+    clog(f"      [cyan]RUN[/cyan]  Shank {shank_id} on GPU {gpu_idx}  →  {n_good} channels  "
+         f"[dim](VRAM {free_gib:.1f}/{total_gib:.1f} GiB free)[/dim]",
+         log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): starting Kilosort4 on {n_good} channels "
+         f"(VRAM {free_gib:.1f}/{total_gib:.1f} GiB free)")
 
-    # Query the assigned GPU's free VRAM before spawning, so we can warn if a
-    # foreign process is squatting on it.  Each subprocess gets its own CUDA
-    # context, fully reclaimed when the subprocess exits.
-    free_vram, total_vram = torch.cuda.mem_get_info(device=gpu_idx)
-
-    if free_vram < 7e9:
-        clog(
-            f"      [yellow]WARN[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  "
-            f"only {free_vram/1e9:.1f} GiB VRAM free — another process may be using the GPU",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): WARNING — only {free_vram/1e9:.1f} GiB free before sort",
-            level="warning",
-        )
-
-    clog(
-        f"      [cyan]RUN[/cyan]  Shank {shank_id} on GPU {gpu_idx}  →  {n_good} channels  "
-        f"[dim](VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free)[/dim]",
-        log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): starting Kilosort4 on {n_good} channels "
-        f"(VRAM {free_vram/1e9:.1f}/{total_vram/1e9:.1f} GiB free)",
-    )
-
-    # Single attempt at quality defaults.  No in-attempt retry tiers — if
-    # this OOMs, we defer the shank and retry it later (when more VRAM has
-    # freed up) at the *same* quality defaults rather than degrading
-    # clustering parameters to fit the current memory pressure.
-    result = _run_sorter_isolated(shank_clean, ks_out, KS4_PARAMS, gpu_idx)
+    t0 = time.monotonic()
+    try:
+        result = _run_sorter_isolated(shank_clean, ks_out, ctx.ks4_params, gpu_idx,
+                                      ctx.params["spikeinterface"].get("chunk_duration", "1s"))
+    finally:
+        ctx.activity.stop(token)
+    attempt = {
+        "gpu": gpu_idx, "free_vram_gib_at_start": round(free_gib, 2),
+        "shared_gpu": token["shared"], "result": result["status"],
+        "duration_s": round(time.monotonic() - t0, 1),
+        "started": datetime.now().isoformat(timespec="seconds"),
+    }
+    summary["attempts"].append(attempt)
+    tb = result.get("traceback")
 
     if result["status"] == "ok":
-        n_units = result["n_units"]
-        clog(
-            f"      [green]DONE[/green] Shank {shank_id} (GPU {gpu_idx})  →  [bold]{n_units} units[/bold]",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): completed — {n_units} units",
-        )
-        summary["status"] = "completed"
-        summary["n_units"] = n_units
-    elif result["status"] == "oom" and not final_attempt:
-        # Other parts of the run (parallel siblings, the parent CUDA
-        # context, future sessions, foreign processes) may still be
-        # holding VRAM on the GPU set.  Defer the shank — first to the
-        # within-session serial retry, then if still failing to the
-        # cross-session retry pass after every other shank in the run
-        # has finished and the GPU is at its maximum free VRAM.  The
-        # retry uses the same KS4_PARAMS — quality is never reduced.
-        err = result.get("error", "CUDA OOM at quality defaults")
-        clog(
-            f"      [yellow]DEFER[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  "
-            f"OOM at quality defaults; deferred for retry once VRAM is free",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): DEFERRED — CUDA OOM at quality "
-            f"defaults, queued for retry once VRAM is available",
-            level="warning",
-        )
-        if result.get("traceback"):
-            log.warning("Full traceback (deferred):\n%s", result["traceback"])
-        summary["status"] = "oom_deferred"
-        summary["error"]  = err
-        # Stash everything needed to retry without re-loading the session.
-        # The shank_rec object is lazy (no copy of the underlying ~50 GB
-        # binary), so keeping the reference is cheap.
-        summary["_retry_ctx"] = {
-            "shank_rec":    shank_rec,
-            "bad_info":     bad_info,
-            "output_dir":   output_dir,
-            "session_name": session_name,
-            "dry_run":      dry_run,
-        }
-    elif result["status"] == "oom":
-        # final_attempt=True — every prior pass and the cross-session
-        # VRAM wait already gave this shank its best shot at quality
-        # defaults.  A persistent OOM here means the GPU genuinely cannot
-        # fit the shank at quality defaults; record `failed` rather than
-        # silently degrading clustering quality.
-        err = result.get("error", "CUDA OOM at quality defaults")
-        clog(
-            f"      [red]FAIL[/red] Shank {shank_id} (GPU {gpu_idx})  →  "
-            f"OOM at quality defaults — re-run with more free VRAM (or on a bigger GPU)",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): FAILED — CUDA OOM persists at quality "
-            f"defaults; re-run when more VRAM is available or use a bigger GPU "
-            f"(quality is never reduced by this pipeline)",
-            level="error",
-        )
-        if result.get("traceback"):
-            log.error("Full traceback:\n%s", result["traceback"])
-        summary["status"] = "failed"
-        summary["error"]  = err
-    else:
-        err = result.get("error", "unknown error")
-        clog(
-            f"      [red]FAIL[/red] Shank {shank_id} (GPU {gpu_idx})  →  {err}",
-            log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): FAILED — {err}",
-            level="error",
-        )
-        if result.get("traceback"):
-            log.error("Full traceback:\n%s", result["traceback"])
-        summary["status"] = "failed"
-        summary["error"]  = err
+        summary["status"], summary["n_units"] = "completed", result["n_units"]
+        summary["completed_at"] = datetime.now().isoformat(timespec="seconds")
+        if ctx.cfg.keep_recording_dat:
+            make_dat_path_relative(ks_out / "sorter_output")
+        clog(f"      [green]DONE[/green] Shank {shank_id} (GPU {gpu_idx})  →  [bold]{result['n_units']} units[/bold]",
+             log, file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): completed — {result['n_units']} units")
+        return summary
 
+    summary["error"] = result.get("error", "unknown error")
+    if result["status"] == "oom" and not final_attempt:
+        baseline = ctx.baseline_gib.get(gpu_idx, total_gib)
+        at_baseline = free_gib >= baseline - CROSS_SESSION_VRAM_TOLERANCE_GIB
+        if token["shared"] or not at_baseline:
+            layer = "serial retry" if token["shared"] else "end-of-run retry"
+            clog(f"      [yellow]DEFER[/yellow] Shank {shank_id} (GPU {gpu_idx})  →  OOM at "
+                 f"quality defaults; queued for {layer}",
+                 log, level="warning",
+                 file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): DEFERRED — CUDA OOM "
+                 f"(shared GPU={token['shared']}, free {free_gib:.1f} GiB vs baseline "
+                 f"{baseline:.1f} GiB); queued for {layer}")
+            if tb:
+                log.warning("Full traceback (deferred):\n%s", tb)
+            summary["status"] = "oom_deferred"
+            summary["_retry"] = {"layer1": token["shared"], "shank_rec": shank_rec,
+                                 "bad_info": bad_info, "output_dir": output_dir}
+            return summary
+        reason = (f"OOM with the GPU to itself at its startup free VRAM "
+                  f"({free_gib:.1f} GiB); a retry cannot get more VRAM")
+    elif result["status"] == "oom":
+        reason = "OOM persists after waiting for free VRAM"
+    else:
+        reason = summary["error"]
+
+    clog(f"      [red]FAIL[/red] Shank {shank_id} (GPU {gpu_idx})  →  {reason}",
+         log, level="error", file_msg=f"    Shank {shank_id} (GPU {gpu_idx}): FAILED — {reason}")
+    if tb:
+        log.error("Full traceback:\n%s", tb)
+    summary["status"] = "failed"
+    if result["status"] == "oom":
+        summary["error"] = f"CUDA OOM at quality defaults: {reason}"
     return summary
+
+
+# ── Session lock ───────────────────────────────────────────────────────────────
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def acquire_session_lock(lock_file: Path) -> tuple[bool, str]:
+    """Atomically create `lock_file`. Returns (acquired, reason if not).
+
+    Stale only when written by this host and its PID is dead; a lock from
+    another host (e.g. another SLURM node) is never auto-removed.
+    """
+    me = {"host": socket.gethostname(), "pid": os.getpid(),
+          "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+          "started": datetime.now().isoformat(timespec="seconds")}
+    for _ in range(2):
+        try:
+            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                other = json.loads(lock_file.read_text())
+            except Exception:
+                other = None
+            if (isinstance(other, dict) and other.get("host") == me["host"]
+                    and not _pid_alive(int(other.get("pid", -1)))):
+                lock_file.unlink(missing_ok=True)
+                continue
+            who = (f"host {other.get('host')} PID {other.get('pid')}"
+                   + (f" (SLURM job {other['slurm_job_id']})" if other.get("slurm_job_id") else "")
+                   + f" since {other.get('started')}") if isinstance(other, dict) else "an unknown process"
+            return False, (f"locked by {who}. If that process is gone, remove the lock: "
+                           f"rm '{lock_file}'")
+        with os.fdopen(fd, "w") as fh:
+            json.dump(me, fh)
+        return True, ""
+    return False, f"could not acquire {lock_file}"
 
 
 # ── Per-session pipeline ───────────────────────────────────────────────────────
 
-def run_session(
-    job: dict,
-    output_root: Path,
-    dry_run: bool,
-    overwrite: bool,
-    log: logging.Logger,
-    gpu_pool: GpuSlotPool,
-) -> list[dict]:
-    """
-    Full pipeline for one recording session:
-      1. Load the Open Ephys binary recording.
-      2. Apply phase_shift correction.
-      3. Detect bad channels per shank.
-      4. Sort each shank with Kilosort4 (in parallel across `gpu_pool` slots).
-      5. Write preprocessing_report.json.
-
-    `output_root` is the per-animal kilosort output root (resolved by
-    `PipelineConfig.output_for(animal)`).
-
-    A session-level file lock (.sort.lock) prevents two script instances from
-    sorting the same session concurrently.  Concurrent script-level instances
-    on the same GPU set would compete for VRAM and cause OOM during clustering;
-    within a single instance, the GpuSlotPool serializes shanks per GPU.
-    """
-    session_name  = job["session_name"]
-    record_node   = job["record_node_dir"]
-    stream_name   = job["stream_name"]
-    stream_folder = job["stream_folder"]
-
-    session_out = output_root / session_name / stream_folder
+def run_session(ctx: RunContext, job: dict, output_root: Path) -> list[dict]:
+    """Lock the `<session>/<stream>/` folder, then sort its shanks."""
+    session_out = pc.session_out_dir(output_root, job)
     session_out.mkdir(parents=True, exist_ok=True)
-
-    # ── Session lock ──────────────────────────────────────────────
     lock_file = session_out / ".sort.lock"
-    if lock_file.exists():
-        try:
-            existing_pid = int(lock_file.read_text().strip())
-            if Path(f"/proc/{existing_pid}").exists():
-                clog(
-                    f"  [red]SKIP[/red] {session_name} already being sorted by "
-                    f"PID {existing_pid}.  Run only one instance per GPU set.",
-                    log, file_msg=f"  Session {session_name}: skipped — already running (PID {existing_pid})",
-                    level="warning",
-                )
-                return []
-        except Exception:
-            pass
-        lock_file.unlink(missing_ok=True)
-
-    lock_file.write_text(str(os.getpid()))
-
+    ok, reason = acquire_session_lock(lock_file)
+    if not ok:
+        clog(f"  [red]SKIP[/red] {job['session_name']}: {reason}", ctx.log, level="warning",
+             file_msg=f"  Session {job['session_name']}: skipped — {reason}")
+        return []
     try:
-        return _sort_session(job, session_out, dry_run, overwrite, log, gpu_pool)
+        with session_log(ctx.log, session_out / "logs" / f"sort_{ctx.tag}.log"):
+            return _sort_session(ctx, job, session_out)
     finally:
         lock_file.unlink(missing_ok=True)
 
 
-def _sort_session(
-    job: dict,
-    session_out: Path,
-    dry_run: bool,
-    overwrite: bool,
-    log: logging.Logger,
-    gpu_pool: GpuSlotPool,
-) -> list[dict]:
-    session_name  = job["session_name"]
-    record_node   = job["record_node_dir"]
-    stream_name   = job["stream_name"]
+def _read_report(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def _bad_info_default(n_total: int, method: str) -> dict:
+    return {"n_total": n_total, "n_bad": 0, "method": method, "channels": {}}
+
+
+def _sort_session(ctx: RunContext, job: dict, session_out: Path) -> list[dict]:
+    log = ctx.log
+    session_name, stream_name = job["session_name"], job["stream_name"]
+    report_path = session_out / "preprocessing_report.json"
+    old_report = _read_report(report_path)
+    old_shanks = {str(s["shank"]): s for s in old_report.get("shanks", [])}
 
     log.info(f"  Session : {session_name}")
     log.info(f"  Stream  : {stream_name}")
     log.info(f"  Output  : {session_out}")
 
-    # ── Load recording ────────────────────────────────────────────
     clog("    [dim]Loading recording …[/dim]", log, file_msg="  Loading recording")
-    rec   = se.read_openephys(record_node, stream_name=stream_name)
-    n_ch  = rec.get_num_channels()
-    fs    = rec.get_sampling_frequency()
+    rec = se.read_openephys(job["record_node_dir"], stream_name=stream_name)
+    n_ch, fs = rec.get_num_channels(), rec.get_sampling_frequency()
     dur_s = rec.get_num_samples() / fs
-    h, m  = divmod(int(dur_s) // 60, 60)
-    probe    = rec.get_probe()
-    n_shanks = len(np.unique(probe.shank_ids)) if hasattr(probe, "shank_ids") else "?"
+    h, m = divmod(int(dur_s) // 60, 60)
+    probe = rec.get_probe()
+    probe_model = getattr(probe, "model_name", "") or "unknown"
+    groups = rec.get_channel_groups()
+    shank_ids = sorted({str(g) for g in groups}, key=int)
+    clog(f"    [green]✓[/green] {probe_model}  ·  {n_ch} ch  ·  {len(shank_ids)} shank(s)  ·  "
+         f"{fs/1e3:.0f} kHz  ·  {h}h {m:02d}m",
+         log, file_msg=f"  Recording: {probe_model}, {n_ch} ch, {len(shank_ids)} shanks, "
+         f"{fs/1e3:.0f} kHz, {h}h {m:02d}m")
 
-    clog(
-        f"    [green]✓[/green] {n_ch} ch  ·  {fs/1e3:.0f} kHz  ·  {h}h {m:02d}m  ·  {n_shanks} shanks",
-        log, file_msg=f"  Recording: {n_ch} ch, {fs/1e3:.0f} kHz, {h}h {m:02d}m, {n_shanks} shanks",
-    )
+    # A shank the last run recorded as failed is re-sorted even if files exist.
+    redo = {s for s, e in old_shanks.items() if e.get("status") == "failed"}
 
-    # ── Phase shift correction ────────────────────────────────────
-    clog("    [dim]Applying phase_shift correction …[/dim]", log, file_msg="  Applying phase_shift")
-    rec_ps = sp.phase_shift(rec)
-    clog("    [green]✓[/green] Phase shift applied", log, file_msg="  Phase shift done")
+    # Everything already sorted → leave the folder (and its report) untouched.
+    if not ctx.overwrite and all(pc.shank_complete(session_out / f"shank{s}") and s not in redo
+                                 for s in shank_ids):
+        clog("    [yellow]SKIP[/yellow] all shanks already sorted (use --overwrite to redo)",
+             log, file_msg="  All shanks already sorted — session skipped")
+        out = []
+        for s in shank_ids:
+            old = old_shanks.get(s, {})
+            out.append({"session_name": session_name, "shank": s,
+                        "n_total_ch": old.get("n_total_ch", int((groups.astype(str) == s).sum())),
+                        "n_bad_ch": old.get("n_bad_ch", 0),
+                        "n_good_ch": old.get("n_good_ch", int((groups.astype(str) == s).sum())),
+                        "status": "skipped_existing", "n_units": old.get("n_units")})
+        return out
 
-    # ── Bad channel detection ─────────────────────────────────────
-    clog(
-        "    [dim]Detecting bad channels per shank (coherence+psd) …[/dim]",
-        log, file_msg="  Detecting bad channels per shank",
-    )
-    bad_by_shank = detect_bad_channels_per_shank(rec_ps, log)
+    pp = ctx.params["preprocessing"]
+    steps = []
+    rec_ps = rec
+    if pp.get("phase_shift", True):
+        rec_ps = sp.phase_shift(rec)
+        steps.append("phase_shift")
+        clog("    [green]✓[/green] Phase shift applied", log, file_msg="  Phase shift applied")
 
-    # ── Sort each shank ───────────────────────────────────────────
-    # Shanks are dispatched to GPU slots from `gpu_pool`.  With one slot per
-    # GPU (default), all shanks of a session can run concurrently when
-    # multiple GPUs are present; on a single-GPU machine they serialize.
-    shank_recs    = rec_ps.split_by("group")
-    all_shank_ids = sorted(shank_recs.keys(), key=lambda x: int(x))
+    method = (pp.get("bad_channels") or {}).get("method", "coherence+psd")
+    clog(f"    [dim]Detecting bad channels per shank ({method}) …[/dim]",
+         log, file_msg="  Detecting bad channels per shank")
+    bad_by_shank = detect_bad_channels_per_shank(rec_ps, ctx)
+    steps.append("detect_bad_channels_per_shank")
 
-    def _run_one_shank(shank_id) -> dict:
-        bad_info = bad_by_shank.get(
-            str(shank_id),
-            {"n_total": 96, "n_bad": 0, "method": "coherence+psd", "channels": {}},
-        )
-        shank_out = session_out / f"shank{shank_id}"
-        gpu_idx = gpu_pool.acquire()
+    shank_recs = {str(k): v for k, v in rec_ps.split_by("group").items()}
+
+    def _bad(sid: str) -> dict:
+        return bad_by_shank.get(sid, _bad_info_default(shank_recs[sid].get_num_channels(), method))
+
+    def _run_one(sid: str) -> dict:
+        gpu_idx = ctx.gpu_pool.acquire()
         try:
-            return sort_shank(
-                shank_id=str(shank_id),
-                shank_rec=shank_recs[shank_id],
-                bad_info=bad_info,
-                output_dir=shank_out,
-                session_name=session_name,
-                dry_run=dry_run,
-                overwrite=overwrite,
-                log=log,
-                gpu_idx=gpu_idx,
-            )
+            return sort_shank(ctx, sid, shank_recs[sid], _bad(sid), session_out / f"shank{sid}",
+                              session_name, gpu_idx, ctx.overwrite or sid in redo)
         finally:
-            gpu_pool.release(gpu_idx)
+            ctx.gpu_pool.release(gpu_idx)
 
-    n_workers = min(len(all_shank_ids), gpu_pool.size)
-    session_summaries: list[dict] = []
-    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="shank") as exe:
-        futures = {exe.submit(_run_one_shank, sid): sid for sid in all_shank_ids}
-        for fut in as_completed(futures):
-            session_summaries.append(fut.result())
+    summaries: list[dict] = []
+    with ThreadPoolExecutor(max_workers=min(len(shank_ids), ctx.gpu_pool.size),
+                            thread_name_prefix="shank") as exe:
+        for fut in as_completed([exe.submit(_run_one, s) for s in shank_ids]):
+            summaries.append(fut.result())
 
-    # ── Within-session deferred OOM retry pass ────────────────────
-    # Any shank that OOMed during the parallel pass is now retried serially
-    # (one-at-a-time, with the ThreadPoolExecutor already joined so all GPU
-    # slots are released).  Each retry runs at the *same* KS4 quality
-    # defaults — only the timing changes, not the parameters — but with the
-    # full per-GPU VRAM available, no contention from peer shanks.
-    # `final_attempt=False`: if this retry also OOMs, the shank stays
-    # `oom_deferred` and gets one more chance in the cross-session retry
-    # pass at the very end of `main()`, where the entire run is idle and
-    # free VRAM is at its absolute maximum.
-    deferred = [r for r in session_summaries if r.get("status") == "oom_deferred"]
-    if deferred:
-        deferred_ids = ", ".join(r["shank"] for r in deferred)
-        clog(
-            f"    [yellow]Deferred retry:[/yellow] {len(deferred)} shank(s) "
-            f"[{deferred_ids}] OOMed in parallel pass — retrying serially with "
-            f"full per-GPU VRAM …",
-            log,
-            file_msg=f"  Deferred retry: {len(deferred)} OOM shank(s) [{deferred_ids}] "
-            f"— retrying serially with full per-GPU VRAM",
-        )
-        for r in deferred:
-            sid_str = r["shank"]
-            sid = next(s for s in all_shank_ids if str(s) == sid_str)
-            bad_info = bad_by_shank.get(
-                sid_str,
-                {"n_total": 96, "n_bad": 0, "method": "coherence+psd", "channels": {}},
-            )
-            shank_out = session_out / f"shank{sid}"
-            gpu_idx = gpu_pool.acquire()
+    # Layer 1: serial retry of shanks that OOMed while sharing a GPU.
+    layer1 = [r for r in summaries if r.get("status") == "oom_deferred" and r["_retry"]["layer1"]]
+    if layer1:
+        ids = ", ".join(r["shank"] for r in layer1)
+        clog(f"    [yellow]Serial retry:[/yellow] shank(s) [{ids}] OOMed while sharing a GPU — "
+             f"retrying one at a time", log, file_msg=f"  Layer 1 serial retry: shanks [{ids}]")
+        for r in layer1:
+            sid = r["shank"]
+            gpu_idx = ctx.gpu_pool.acquire()
             try:
-                # Pass overwrite=True because the deferred shank's output
-                # folder contains an incomplete sort from the failed parallel
-                # attempt; without this _sort_complete() would still report
-                # False (no spike_times.npy) but a leftover folder would
-                # block run_sorter.  The KS4 wrapper handles the cleanup
-                # via remove_existing_folder=True (set in the spawn target).
-                new_summary = sort_shank(
-                    shank_id=sid_str,
-                    shank_rec=shank_recs[sid],
-                    bad_info=bad_info,
-                    output_dir=shank_out,
-                    session_name=session_name,
-                    dry_run=dry_run,
-                    overwrite=True,
-                    log=log,
-                    gpu_idx=gpu_idx,
-                    final_attempt=False,
-                )
+                # overwrite=True: the failed attempt left an incomplete folder.
+                new = sort_shank(ctx, sid, shank_recs[sid], _bad(sid), session_out / f"shank{sid}",
+                                 session_name, gpu_idx, overwrite=True, prior=r)
             finally:
-                gpu_pool.release(gpu_idx)
-            for i, s in enumerate(session_summaries):
-                if s["shank"] == sid_str:
-                    session_summaries[i] = new_summary
-                    break
+                ctx.gpu_pool.release(gpu_idx)
+            summaries[next(i for i, x in enumerate(summaries) if x is r)] = new
 
-    # Restore session-order ordering for the summary report
-    session_summaries.sort(key=lambda r: int(r["shank"]))
+    summaries.sort(key=lambda r: int(r["shank"]))
+    for r in summaries:
+        if r.get("_retry"):
+            r["_retry"]["job"] = job          # for the end-of-run retry
+        if r["status"] == "skipped_existing" and r["shank"] in old_shanks:
+            r["n_units"] = old_shanks[r["shank"]].get("n_units")
 
-    # ── Write preprocessing report ────────────────────────────────
-    report = {
-        "session":             session_name,
-        "stream":              stream_name,
-        "n_channels":          n_ch,
-        "sample_rate_hz":      fs,
-        "duration_s":          round(dur_s, 1),
-        "probe_model":         probe.model_name if hasattr(probe, "model_name") else "unknown",
-        "n_shanks":            n_shanks,
-        "preprocessing_steps": ["phase_shift", "detect_bad_channels_per_shank"],
-        "bad_channel_method":  "coherence+psd (applied per shank)",
-        "ks4_params":          KS4_PARAMS,
-        "shanks": [
-            {
-                "shank":      r["shank"],
-                "n_total_ch": r["n_total_ch"],
-                "n_bad_ch":   r["n_bad_ch"],
-                "n_good_ch":  r["n_good_ch"],
-                "status":     r["status"],
-                "n_units":    r["n_units"],
-            }
-            for r in session_summaries
-        ],
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    report_path = session_out / "preprocessing_report.json"
-    report_path.write_text(json.dumps(report, indent=2))
-    clog(
-        f"    [green]✓[/green] Report saved → [dim]{report_path}[/dim]",
-        log, file_msg=f"  Preprocessing report saved: {report_path}",
-    )
-
-    return session_summaries
+    write_report(ctx, report_path, old_report, job, summaries, {
+        "n_channels": n_ch, "sample_rate_hz": fs, "duration_s": round(dur_s, 1),
+        "probe_model": probe_model, "n_shanks": len(shank_ids), "preprocessing_steps": steps,
+    })
+    return summaries
 
 
-# ── Summary table ──────────────────────────────────────────────────────────────
+def write_report(ctx: RunContext, path: Path, old: dict, job: dict, summaries: list[dict],
+                 recording_meta: dict | None = None) -> None:
+    """Write preprocessing_report.json, keeping entries of shanks this run skipped."""
+    if ctx.dry_run:
+        return
+    shanks = {str(s["shank"]): s for s in old.get("shanks", [])}
+    for r in summaries:
+        if r["status"] == "skipped_existing" and r["shank"] in shanks:
+            continue
+        shanks[r["shank"]] = {k: r.get(k) for k in (
+            "shank", "n_total_ch", "n_bad_ch", "n_good_ch", "status", "n_units",
+            "attempts", "completed_at", "error") if r.get(k) is not None or k in ("n_units",)}
+    report = dict(old)
+    report.update({"session": job["session_name"], "stream": job["stream_name"]})
+    if recording_meta:
+        report.update(recording_meta)
+    report["shanks"] = [shanks[k] for k in sorted(shanks, key=int)]
+    report["runs"] = list(old.get("runs", [])) + [dict(ctx.provenance, run_tag=ctx.tag)]
+    report["generated_at"] = datetime.now().isoformat(timespec="seconds")
+    path.write_text(json.dumps(report, indent=2, default=str))
+    clog(f"    [green]✓[/green] Report saved → [dim]{path}[/dim]", ctx.log,
+         file_msg=f"  Report saved: {path}")
+
+
+# ── Layer 2: end-of-run retry ──────────────────────────────────────────────────
+
+def cross_session_oom_retry(ctx: RunContext, all_results: list[dict]) -> None:
+    """Retry each still-deferred shank once, serially, after everything else
+    finished, on the GPU with most free VRAM once it is back near baseline."""
+    log = ctx.log
+    deferred = [i for i, r in enumerate(all_results) if r.get("status") == "oom_deferred"]
+    if not deferred:
+        return
+    console.print()
+    console.rule("[bold yellow]End-of-run OOM retry[/bold yellow]")
+    log.info("─" * 78)
+    log.info(f"End-of-run OOM retry — {len(deferred)} shank(s)")
+
+    for n, idx in enumerate(deferred, 1):
+        r = all_results[idx]
+        ctx_r = r["_retry"]
+        job = ctx_r["job"]
+        gpu_idx, free_gib, total_gib = _pick_gpu_with_most_free_vram()
+        target = max(0.0, ctx.baseline_gib.get(gpu_idx, total_gib) - CROSS_SESSION_VRAM_TOLERANCE_GIB)
+        clog(f"  [cyan]Retry {n}/{len(deferred)}[/cyan]  ·  "
+             f"{pc.short_session(r['session_name'], job['animal'])} / shank {r['shank']}  →  GPU {gpu_idx} "
+             f"[dim]({free_gib:.1f}/{total_gib:.1f} GiB free, target ≥ {target:.1f} GiB)[/dim]",
+             log, file_msg=f"  Retry {n}: {r['session_name']} / shank {r['shank']} on GPU {gpu_idx} "
+             f"({free_gib:.1f} GiB free, target {target:.1f} GiB)")
+        wait_for_vram(gpu_idx, target, log, timeout_s=CROSS_SESSION_VRAM_WAIT_S)
+        session_out = ctx_r["output_dir"].parent
+        with session_log(log, session_out / "logs" / f"sort_{ctx.tag}.log"):
+            new = sort_shank(ctx, r["shank"], ctx_r["shank_rec"], ctx_r["bad_info"],
+                             ctx_r["output_dir"], r["session_name"], gpu_idx,
+                             overwrite=True, final_attempt=True, prior=r)
+            report_path = session_out / "preprocessing_report.json"
+            write_report(ctx, report_path, _read_report(report_path), job, [new])
+        all_results[idx] = new
+
+
+# ── Summary and guidance ───────────────────────────────────────────────────────
+
+STATUS_DISPLAY = {
+    "completed":                ("[bold green]DONE[/bold green]", "DONE"),
+    "dry_run":                  ("[dim]DRY RUN[/dim]", "DRY RUN"),
+    "skipped_existing":         ("[yellow]SKIPPED[/yellow]", "SKIPPED (exists)"),
+    "skipped_too_few_channels": ("[red]TOO FEW CH[/red]", "SKIPPED (too few ch)"),
+    "failed":                   ("[bold red]FAILED[/bold red]", "FAILED"),
+    "oom_deferred":             ("[bold red]OOM (deferred)[/bold red]", "OOM (deferred)"),
+}
+
 
 def print_summary(all_results: list[dict], log: logging.Logger) -> None:
-    STATUS_DISPLAY = {
-        "completed":               ("[bold green]  DONE[/bold green]",        "DONE"),
-        "dry_run":                 ("[dim]  DRY RUN[/dim]",                   "DRY RUN"),
-        "skipped_existing":        ("[yellow]  SKIPPED[/yellow]",             "SKIPPED (exists)"),
-        "skipped_too_few_channels":("[red]  TOO FEW CH[/red]",               "SKIPPED (too few ch)"),
-        "failed":                  ("[bold red]  FAILED[/bold red]",          "FAILED"),
-        # Defensive: oom_deferred should be replaced by 'completed' or
-        # 'failed' before the summary is printed; if it isn't, surface it.
-        "oom_deferred":            ("[bold red]  OOM (deferred)[/bold red]", "OOM (deferred)"),
-    }
-
-    table = Table(
-        title="[bold]Pipeline Summary[/bold]",
-        box=box.ROUNDED,
-        show_lines=True,
-        border_style="cyan",
-        title_style="bold white",
-    )
-    table.add_column("Session",  style="dim", no_wrap=True)
-    table.add_column("Shank",    justify="center")
-    table.add_column("Channels", justify="center")
-    table.add_column("Bad ch",   justify="center")
-    table.add_column("Status",   justify="left")
-    table.add_column("Units",    justify="center")
-
-    log.info("")
+    table = Table(title="[bold]Pipeline Summary[/bold]", box=box.ROUNDED, show_lines=True,
+                  border_style="cyan", title_style="bold white")
+    for col, just in (("Session", "left"), ("Shank", "center"), ("Channels", "center"),
+                      ("Bad ch", "center"), ("Status", "left"), ("Units", "center")):
+        table.add_column(col, justify=just, no_wrap=(col == "Session"))
     log.info("─" * 78)
     log.info("SUMMARY")
-    log.info(f"  {'Session':<46}  {'Shank':>5}  {'Ch':>8}  {'Bad':>4}  {'Status':<20}  {'Units':>5}")
-    log.info("─" * 78)
-
-    prev_session = None
+    prev = None
     for r in all_results:
-        session_label = r["session_name"] if r["session_name"] != prev_session else ""
-        short_session = r["session_name"].replace("LUMS0013_luminose_hf_goNogo_", "")
-        short_label   = short_session if r["session_name"] != prev_session else ""
-        prev_session  = r["session_name"]
-
-        rich_status, plain_status = STATUS_DISPLAY.get(r["status"], (r["status"], r["status"]))
-        units_str = str(r["n_units"]) if r["n_units"] is not None else "—"
-
-        table.add_row(
-            short_label,
-            str(r["shank"]),
-            f"{r['n_good_ch']}/{r['n_total_ch']}",
-            str(r["n_bad_ch"]),
-            rich_status,
-            units_str,
-        )
-        log.info(
-            f"  {session_label:<46}  {r['shank']:>5}  "
-            f"{r['n_good_ch']:>3}/{r['n_total_ch']:<3}  {r['n_bad_ch']:>4}  "
-            f"{plain_status:<20}  {units_str:>5}"
-        )
-
-    log.info("─" * 78)
+        label = r["session_name"] if r["session_name"] != prev else ""
+        prev = r["session_name"]
+        rich_s, plain_s = STATUS_DISPLAY.get(r["status"], (r["status"], r["status"]))
+        units = str(r["n_units"]) if r.get("n_units") is not None else "—"
+        table.add_row(label, str(r["shank"]), f"{r['n_good_ch']}/{r['n_total_ch']}",
+                      str(r["n_bad_ch"]), rich_s, units)
+        log.info(f"  {label:<46}  {r['shank']:>5}  {r['n_good_ch']:>3}/{r['n_total_ch']:<3}  "
+                 f"{r['n_bad_ch']:>4}  {plain_s:<20}  {units:>5}")
     console.print()
     console.print(table)
-
-    n_done   = sum(1 for r in all_results if r["status"] == "completed")
-    n_total  = len(all_results)
-    n_failed = sum(1 for r in all_results if r["status"] == "failed")
-
-    summary_lines = [f"[bold]Sorted:[/bold] {n_done}/{n_total} shanks completed"]
-    if n_failed:
-        summary_lines.append(f"[red]Failed: {n_failed}[/red]")
-
-    console.print("  " + "   ".join(summary_lines))
-    log.info(f"Sorted: {n_done}/{n_total} shanks  |  Failed: {n_failed}")
+    n_done = sum(r["status"] == "completed" for r in all_results)
+    n_failed = sum(r["status"] == "failed" for r in all_results)
+    console.print(f"  [bold]Sorted:[/bold] {n_done}/{len(all_results)} shanks completed"
+                  + (f"   [red]Failed: {n_failed}[/red]" if n_failed else ""))
+    log.info(f"Sorted: {n_done}/{len(all_results)} shanks  |  Failed: {n_failed}")
 
 
-# ── End-of-run failure guidance ────────────────────────────────────────────────
-
-def print_failure_guidance(
-    all_results: list[dict],
-    cfg: PipelineConfig,
-    log: logging.Logger,
-) -> None:
-    """If any shanks ended in `failed`, print a prominent panel telling the
-    user how to recover.  Tone depends on `cfg.slurm` — local users are
-    pointed at bigger GPUs / SWC HPC; cluster users at larger-VRAM partitions."""
+def print_failure_guidance(all_results: list[dict], log: logging.Logger) -> None:
     failed = [r for r in all_results if r["status"] == "failed"]
     if not failed:
         return
-
-    failed_lines = "\n".join(
+    lines = "\n".join(
         f"  • [dim]{r['session_name']}[/dim] / shank [bold]{r['shank']}[/bold]: "
-        f"{((r.get('error') or 'failed').splitlines() or ['failed'])[0][:120]}"
-        for r in failed
-    )
-
-    if cfg.slurm:
-        body = (
-            f"[bold red]{len(failed)} shank(s) failed[/bold red] on the "
-            f"allocated GPU at quality defaults.\n"
-            f"[dim]Quality is never reduced by this pipeline — clustering "
-            f"parameters stay at Kilosort4's recommended settings.[/dim]\n\n"
-            f"{failed_lines}\n\n"
-            f"[bold]Next step on SWC HPC:[/bold]\n"
-            f"  Re-submit the failed sessions on a larger-VRAM GPU partition.  "
-            f"Edit the SBATCH header in\n"
-            f"  [dim]slurm/run_kilosort_array.sbatch[/dim] to request a bigger "
-            f"card (e.g. an A100 80 GiB),\n"
-            f"  then re-submit only the failed array indices."
-        )
-        title  = "[bold]Failed shanks need a bigger GPU partition[/bold]"
-        border = "red"
+        f"{((r.get('error') or 'failed').splitlines() or ['failed'])[0][:140]}" for r in failed)
+    oom = any("OOM" in (r.get("error") or "") for r in failed)
+    if pc.running_under_slurm():
+        fix = ("Re-submit on a GPU with more memory, e.g.\n"
+               "  [cyan]slurm/submit.sh --gres gpu:<type>:1 <config> -- --session <name>[/cyan]")
     else:
-        body = (
-            f"[bold red]{len(failed)} shank(s) failed[/bold red] on this local "
-            f"machine at Kilosort4's quality defaults.\n"
-            f"[dim]Quality is never reduced by this pipeline — clustering "
-            f"parameters stay at Kilosort4's recommended settings, even when "
-            f"VRAM is tight.[/dim]\n\n"
-            f"{failed_lines}\n\n"
-            f"[bold]Next steps:[/bold]\n"
-            f"  1. Make sure no other process holds VRAM "
-            f"([dim]nvidia-smi[/dim]) and re-run with [cyan]--overwrite[/cyan].\n"
-            f"  2. If the local GPU is genuinely too small, re-run on a "
-            f"workstation with a larger GPU\n"
-            f"     ([dim]≥16 GiB total VRAM[/dim] is the safe threshold for "
-            f"Kilosort4 clustering at quality defaults), OR\n"
-            f"  3. Submit the run to the SWC HPC cluster — see "
-            f"[dim]slurm/README.md[/dim] and set [cyan]slurm: true[/cyan] in "
-            f"your config."
-        )
-        title  = "[bold]Failed shanks need a bigger GPU or the SWC HPC[/bold]"
-        border = "yellow"
-
+        fix = ("Check [dim]nvidia-smi[/dim] for other processes holding VRAM and re-run, or run on a "
+               "larger GPU / the cluster (README §6b).")
+    body = (f"[bold red]{len(failed)} shank(s) failed.[/bold red] Quality settings are never lowered "
+            f"to make a shank fit.\n\n{lines}\n\n"
+            + (f"[bold]Next step:[/bold] {fix}\n" if oom else "")
+            + "Details: per-session log and README §9 Troubleshooting.")
     console.print()
-    console.print(Panel(body, title=title, border_style=border, padding=(0, 2)))
-    log.warning("─" * 78)
-    log.warning(f"{len(failed)} shank(s) failed (slurm={cfg.slurm}); see end-of-run panel.")
+    console.print(Panel(body, title="[bold]Failed shanks[/bold]", border_style="red", padding=(0, 2)))
     for r in failed:
-        log.warning(
-            f"  FAILED  {r['session_name']} / shank {r['shank']}: "
-            f"{r.get('error') or 'failed'}"
-        )
+        log.warning(f"FAILED  {r['session_name']} / shank {r['shank']}: {r.get('error') or 'failed'}")
+
+
+# ── Provenance ─────────────────────────────────────────────────────────────────
+
+def git_commit() -> str | None:
+    try:
+        out = subprocess.run(["git", "-C", str(pc.REPO_DIR), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode != 0:
+            return None
+        dirty = subprocess.run(["git", "-C", str(pc.REPO_DIR), "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+        return out.stdout.strip() + ("-dirty" if dirty else "")
+    except Exception:
+        return None
+
+
+def build_provenance(cfg: PipelineConfig, sparams: pc.SortingParams, ks4_params: dict,
+                     gpus: list[dict]) -> dict:
+    import kilosort
+    import spikeinterface
+    return {
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "host": socket.gethostname(),
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "versions": {"spikeinterface": spikeinterface.__version__,
+                     "kilosort": kilosort.__version__, "torch": torch.__version__,
+                     "cuda": torch.version.cuda},
+        "git_commit": git_commit(),
+        "run_config": str(cfg.config_path),
+        "params_files": [str(p) for p in sparams.sources],
+        "effective_params": dict(sparams.params, kilosort4=ks4_params),
+        "user_quality_overrides": sparams.user_quality_overrides,
+        "gpus": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items()} for g in gpus],
+    }
+
+
+# ── Disk preflight (decision 9) ────────────────────────────────────────────────
+
+def report_disk(estimates: list[dict]) -> None:
+    total = sum(e["need_bytes"] for e in estimates)
+    console.print(f"  [bold]Disk   :[/bold]  needs ~{fmt_gib(total)}")
+    for path, need, free in pc.disk_by_filesystem(estimates):
+        style = "red" if need > free else "dim"
+        console.print(f"            [{style}]{path}: needs ~{fmt_gib(need)}, {fmt_gib(free)} free[/{style}]")
+
+
+def disk_preflight(cfg: PipelineConfig, jobs: list[dict], overwrite: bool, slots: int,
+                   block: bool) -> list[dict]:
+    """Estimate and, on a workstation, stop or re-route when space is short.
+    May change cfg.output_path (this run only). Returns the estimates."""
+    while True:
+        est = pc.estimate_jobs(cfg, jobs, cfg.output_for, overwrite, slots)
+        report_disk(est)
+        short = [row for row in pc.disk_by_filesystem(est) if row[1] > row[2]]
+        if not short or not block:
+            if short:
+                console.print("  [yellow]WARN[/yellow] estimated disk need exceeds free space (not blocking)")
+            return est
+        for path, need, free in short:
+            console.print(f"  [red]Not enough disk space[/red] under {path}: needs ~{fmt_gib(need)}, "
+                          f"{fmt_gib(free)} free (short by {fmt_gib(need - free)})")
+        if not sys.stdin.isatty():
+            raise SystemExit(1)
+        answer = console.input(
+            "  Alternative output_path for this run (may contain {animal}); empty to quit: ").strip()
+        if not answer:
+            raise SystemExit(1)
+        cfg.output_path = answer
+        console.print(f"  [dim]To make this permanent, set in {cfg.config_path}:[/dim]\n"
+                      f"    output_path: {answer}")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Kilosort4 spike sorting pipeline (config-driven, multi-animal)",
+    p = argparse.ArgumentParser(
+        description="Kilosort4 spike sorting pipeline (config-driven, multi-animal).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Examples:\n"
-            "  python 01_run_kilosort4.py -f config.yml --dry-run\n"
-            "  python 01_run_kilosort4.py -f config.yml\n"
-            "  python 01_run_kilosort4.py -f config.yml --animal LUMS0013\n"
-            "  python 01_run_kilosort4.py -f config.yml --session LUMS0013_..._11-32-31\n"
-            "  python 01_run_kilosort4.py -f config.yml --overwrite\n"
-            "  python 01_run_kilosort4.py -f config.yml --list-tasks   # SLURM enumeration\n"
-        ),
-    )
-    parser.add_argument("-f", "--file", "--config", required=True, dest="config_file",
-        metavar="PATH",
-        help="Path to YAML/JSON config (animals, paths, slurm flag).  See config.example.yml.")
-    parser.add_argument("--dry-run", action="store_true",
-        help="Preprocessing and bad-channel detection only; skip Kilosort4.")
-    parser.add_argument("--overwrite", action="store_true",
-        help="Re-sort shanks that already have a completed kilosort4/ output.")
-    parser.add_argument("--animal", default=None, metavar="ANIMAL_ID",
-        help="Sort only this animal (must appear in config.animals).  Default: all animals.")
-    parser.add_argument("--session", default=None, metavar="SESSION_NAME",
-        help="Sort only this session folder (exact name).  Overrides "
-             "config.sessions if both are set.  For multi-session filters "
-             "or filtering by date, use the `sessions:` list in the config.")
-    parser.add_argument("--max-parallel", type=int, default=None, metavar="N",
-        help="Override config.max_parallel.  0 = auto (one slot per detected GPU when "
-             "total VRAM ≥ 16 GiB, else single slot pinned to the GPU with most free "
-             "VRAM); N > 0 = user override (round-robined across GPUs).")
-    parser.add_argument("--list-tasks", action="store_true",
-        help="Print one '<animal>/<session>' pair per line on stdout, then exit.  "
-             "Used by SLURM array sbatch to enumerate tasks.")
-    return parser
+        epilog=("Examples:\n"
+                "  python 01_run_kilosort4.py -f config.yml --dry-run\n"
+                "  python 01_run_kilosort4.py -f config.yml\n"
+                "  python 01_run_kilosort4.py -f config.yml --session ANIMAL01_task_2026-04-28_11-32-31\n"
+                "  python 01_run_kilosort4.py -f config.yml --list-tasks\n"))
+    p.add_argument("-f", "--file", "--config", required=True, dest="config_file", metavar="PATH",
+                   help="Run config (YAML/JSON). See config.example.yml.")
+    p.add_argument("--params", metavar="PATH", default=None,
+                   help="Sorting-params override file; replaces the run config's params_file.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Preprocess and detect bad channels only; no Kilosort4, no CUDA needed.")
+    p.add_argument("--overwrite", action="store_true", help="Re-sort shanks that already have output.")
+    p.add_argument("--animal", metavar="ID", help="Only this animal (must be in the config).")
+    p.add_argument("--session", metavar="NAME",
+                   help="Only this exact session folder; replaces the config's sessions list.")
+    p.add_argument("--max-parallel", type=int, metavar="N",
+                   help="Concurrent shank slots (0 = auto). Overrides max_parallel.")
+    p.add_argument("--min-free-vram", type=float, metavar="GIB",
+                   help="Free VRAM a GPU needs for an auto slot. Overrides min_free_vram_gib.")
+    p.add_argument("--list-tasks", action="store_true",
+                   help="Print '<animal>/<session>' per line and exit (SLURM task manifest).")
+    p.add_argument("--estimate-disk", action="store_true",
+                   help="Print the disk-space estimate for all tasks and exit.")
+    return p
 
 
-def main():
+def main() -> int:
     args = _build_arg_parser().parse_args()
-    cfg  = load_config(args.config_file)
-
-    # Validate --animal filter against config.
+    cfg = load_config(args.config_file)
     if args.animal and args.animal not in cfg.animals:
-        raise SystemExit(
-            f"--animal {args.animal!r} not in config.animals "
-            f"({', '.join(cfg.animals)})"
-        )
-    animals_to_run = [args.animal] if args.animal else list(cfg.animals)
+        raise SystemExit(f"--animal {args.animal!r} not in config animals ({', '.join(cfg.animals)})")
+    animals = [args.animal] if args.animal else list(cfg.animals)
+    if args.max_parallel is not None:
+        cfg.max_parallel = args.max_parallel
+    if args.min_free_vram is not None:
+        cfg.min_free_vram_gib = args.min_free_vram
+    filters = [args.session] if args.session else list(cfg.sessions)
 
-    # Effective max_parallel: CLI overrides config.
-    max_parallel = args.max_parallel if args.max_parallel is not None else cfg.max_parallel
+    jobs: list[dict] = []
+    for animal in animals:
+        found = pc.discover_jobs(cfg, animal, filters)
+        if not found and not args.list_tasks:
+            pc.warn(f"No Neuropixels sessions for {animal} under {cfg.raw_for(animal)}")
+        jobs.extend(found)
 
-    # Effective session filter: CLI --session is a single-rule exact match
-    # and overrides cfg.sessions entirely.  Otherwise the config filter
-    # (dates and/or full names) applies; empty list = no filter.
-    effective_session_filters = [args.session] if args.session else list(cfg.sessions)
-
-    # ── --list-tasks: enumerate (animal, session) pairs and exit ─────────
-    # No CUDA / log-file setup; this is purely metadata for SLURM sbatch.
     if args.list_tasks:
-        for animal in animals_to_run:
-            jobs = discover_sessions(
-                cfg.raw_for(animal), animal,
-                session_filters=effective_session_filters,
-                path_is_shared=cfg.path_is_shared,
-            )
-            seen = set()
-            for j in jobs:
-                if j["session_name"] in seen:
-                    continue
-                seen.add(j["session_name"])
-                print(f"{animal}/{j['session_name']}")
-        return
+        seen = set()
+        for j in jobs:
+            key = f"{j['animal']}/{j['session_name']}"
+            if key not in seen:
+                seen.add(key)
+                print(key)
+        return 0
 
-    # Parallel chunk I/O for parent-side preprocessing (bad channel detection,
-    # recording reads).  Each sort subprocess sets its own n_jobs=1 internally.
-    si.set_global_job_kwargs(n_jobs=_N_IO_JOBS, chunk_duration="1s", progress_bar=True)
+    if args.estimate_disk:
+        est = pc.estimate_jobs(cfg, jobs, cfg.output_for, args.overwrite, 1)
+        for e in est:
+            print(f"  {fmt_gib(e['need_bytes']):>12}  {e['job']['animal']}/{e['job']['session_name']}"
+                  f"  ({e['pending']}/{e['n_shanks']} shanks pending)")
+        print(f"  {fmt_gib(sum(e['need_bytes'] for e in est)):>12}  total"
+              f"  (keep_recording_dat={cfg.keep_recording_dat})")
+        for path, need, free in pc.disk_by_filesystem(est):
+            print(f"  {path}: needs ~{fmt_gib(need)}, {fmt_gib(free)} free"
+                  + ("  ← NOT ENOUGH" if need > free else ""))
+        return 0
 
-    if not torch.cuda.is_available():
-        console.print(Panel(
-            "[bold red]CUDA not available — aborting.[/bold red]\n"
-            "Kilosort4 requires an NVIDIA GPU with CUDA.\n"
-            "Run [bold]00_check_environment.py[/bold] to diagnose.",
-            border_style="red",
-        ))
-        sys.exit(1)
+    if not jobs:
+        console.print(f"[red]No Neuropixels sessions found for any animal in {cfg.config_path}[/red]")
+        return 1
+
+    _import_heavy()
+    sparams = pc.load_sorting_params(cfg, args.params, pc.si_kilosort4_keys())
+    ks4_params = dict(sparams.params["kilosort4"])
+    ks4_params["delete_recording_dat"] = not cfg.keep_recording_dat
+    n_jobs = sparams.params["spikeinterface"].get("n_jobs") or min(8, os.cpu_count() or 4)
+    si.set_global_job_kwargs(n_jobs=n_jobs, progress_bar=True,
+                             chunk_duration=sparams.params["spikeinterface"].get("chunk_duration", "1s"))
 
     gpus = detect_gpus()
-    cuda_ver = torch.version.cuda
-    gpu_pool, pool_policy_note = build_gpu_pool(max_parallel)
+    pool_warning = None
+    if gpus:
+        slots, pool_note, pool_warning = pc.select_gpu_slots(gpus, cfg.max_parallel, cfg.min_free_vram_gib)
+    elif args.dry_run:
+        slots, pool_note = [0], "no CUDA device (dry run)"
+    else:
+        console.print(Panel("[bold red]CUDA not available — aborting.[/bold red]\n"
+                            "Kilosort4 needs an NVIDIA GPU. Run 00_check_environment.py to diagnose.\n"
+                            "(--dry-run works without CUDA.)", border_style="red"))
+        return 1
+    gpu_pool = GpuSlotPool(slots)
+    baseline = {g["index"]: g["free_gib"] for g in gpus}
 
-    # Per-GPU baseline of free VRAM at startup, before any sort has run.
-    # Used by the cross-session OOM retry pass to decide when a GPU is
-    # "as free as it's going to get" — much more realistic than a fixed
-    # percentage of total VRAM, since it naturally accounts for whatever
-    # display server / browser / driver scratch is consuming VRAM on
-    # this host.
-    gpu_free_baseline_gib = {g["index"]: g["free_gib"] for g in gpus}
-
-    # Discover all jobs across selected animals.  Done before opening the
-    # log file so we can fail fast (and not leave an empty log) if no
-    # sessions match.
-    all_jobs: list[dict] = []
-    for animal in animals_to_run:
-        animal_jobs = discover_sessions(
-            cfg.raw_for(animal), animal,
-            session_filters=effective_session_filters,
-            path_is_shared=cfg.path_is_shared,
-        )
-        if not animal_jobs:
-            console.print(
-                f"[yellow]No Neuropixels sessions found for "
-                f"[bold]{animal}[/bold] under {cfg.raw_for(animal)}[/yellow]"
-            )
-        all_jobs.extend(animal_jobs)
-
-    if not all_jobs:
-        console.print(
-            f"[red]No Neuropixels sessions found for any animal in {cfg.config_path}[/red]"
-        )
-        sys.exit(1)
-
-    # Logs go under the first selected animal's output_path/logs.  The log
-    # captures the entire multi-animal run; pinning to the first animal is
-    # an arbitrary but reproducible choice that reuses the existing layout.
-    first_animal = animals_to_run[0]
-    logs_dir = cfg.output_for(first_animal) / "logs"
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file  = logs_dir / f"run_kilosort4_{timestamp}.log"
-    log       = setup_file_logger(log_file)
-
-    n_shanks_total = len(all_jobs) * 4
-    mode_tag = "DRY RUN — preprocessing only" if args.dry_run else "FULL SORT"
-    if args.overwrite:
-        mode_tag += " + overwrite"
-    env_tag = "SWC HPC (slurm)" if cfg.slurm else "local"
-
-    import spikeinterface
-    from kilosort import __version__ as ks_ver
-
-    gpu_lines = "\n".join(
-        f"GPU {g['index']}: [cyan]{g['name']}[/cyan]  ·  "
-        f"VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free"
-        for g in gpus
-    )
-    pool_summary = (
-        f"{gpu_pool.size} concurrent shank slot(s) across "
-        f"{len(gpu_pool.gpu_indices)} GPU(s) "
-        f"[{', '.join(str(i) for i in gpu_pool.gpu_indices)}]"
-    )
-    animals_summary = ", ".join(animals_to_run)
-    console.print(Panel(
-        f"[bold white]Kilosort4 Spike Sorting Pipeline[/bold white]  ·  "
-        f"animals: [cyan]{animals_summary}[/cyan]  ·  env: [cyan]{env_tag}[/cyan]\n"
-        f"NP2.0 (4-shank, 384 ch)  ·  SpikeInterface {spikeinterface.__version__}  ·  "
-        f"Kilosort4 {ks_ver}  ·  CUDA {cuda_ver}\n"
-        f"{gpu_lines}\n"
-        f"Parallelism: {pool_summary}\n"
-        f"[dim]{pool_policy_note}[/dim]",
-        border_style="cyan",
-        padding=(0, 2),
-    ))
+    under_slurm = pc.running_under_slurm()
+    block_disk = not (args.dry_run or under_slurm)
     console.print(f"  [bold]Config :[/bold]  [dim]{cfg.config_path}[/dim]")
-    console.print(f"  [bold]Mode   :[/bold]  {mode_tag}")
-    console.print(f"  [bold]Jobs   :[/bold]  {len(all_jobs)} session-stream(s)  ×  4 shanks  =  {n_shanks_total} sort jobs")
+    disk_preflight(cfg, jobs, args.overwrite, gpu_pool.size, block=block_disk)
+
+    tag = run_tag()
+    log_file = cfg.output_for(animals[0]) / "logs" / f"run_kilosort4_{tag}.log"
+    log = setup_file_logger(log_file)
+    provenance = build_provenance(cfg, sparams, ks4_params, gpus)
+    ctx = RunContext(cfg=cfg, log=log, params=sparams.params, ks4_params=ks4_params,
+                     gpu_pool=gpu_pool, baseline_gib=baseline, dry_run=args.dry_run,
+                     overwrite=args.overwrite, tag=tag, provenance=provenance)
+
+    mode = "DRY RUN — preprocessing only" if args.dry_run else "FULL SORT"
+    if args.overwrite:
+        mode += " + overwrite"
+    env_tag = "SLURM" if under_slurm else "workstation"
+    v = provenance["versions"]
+    gpu_lines = "\n".join(f"GPU {g['index']}: [cyan]{g['name']}[/cyan]  ·  "
+                          f"VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free" for g in gpus)
+    pool_summary = (f"{gpu_pool.size} concurrent shank slot(s) on GPU(s) "
+                    f"[{', '.join(map(str, gpu_pool.gpu_indices))}]")
+    console.print(Panel(
+        f"[bold white]Kilosort4 Spike Sorting[/bold white]  ·  animals: [cyan]{', '.join(animals)}[/cyan]"
+        f"  ·  env: [cyan]{env_tag}[/cyan]\n"
+        f"SpikeInterface {v['spikeinterface']}  ·  Kilosort4 {v['kilosort']}  ·  "
+        f"torch {v['torch']}  ·  CUDA {v['cuda']}\n"
+        + (gpu_lines + "\n" if gpu_lines else "")
+        + f"Parallelism: {pool_summary}\n[dim]{pool_note}[/dim]",
+        border_style="cyan", padding=(0, 2)))
+    if pool_warning:
+        console.print(f"  [yellow]WARN[/yellow] {pool_warning}")
+    if sparams.user_quality_overrides:
+        console.print(f"  [yellow]NOTE[/yellow] user override of KS4 quality defaults: "
+                      f"{sparams.user_quality_overrides}")
+    console.print(f"  [bold]Params :[/bold]  [dim]{', '.join(str(p) for p in sparams.sources)}[/dim]")
+    console.print(f"  [bold]Mode   :[/bold]  {mode}")
+    console.print(f"  [bold]Jobs   :[/bold]  {len(jobs)} session-stream(s)")
     console.print(f"  [bold]Log    :[/bold]  [dim]{log_file}[/dim]")
 
     log.info("=" * 78)
-    log.info(f"Kilosort4 Pipeline  —  animals: {animals_summary}  ·  env: {env_tag}")
+    log.info(f"Kilosort4 pipeline — animals: {', '.join(animals)} · env: {env_tag} · mode: {mode}")
     log.info(f"Config  : {cfg.config_path}")
-    log.info(f"Mode    : {mode_tag}")
-    log.info(f"CUDA    : {cuda_ver}")
     for g in gpus:
-        log.info(f"GPU {g['index']}  : {g['name']} | VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free")
-    log.info(f"Pool    : {pool_summary}")
-    log.info(f"Policy  : {pool_policy_note}")
-    log.info(f"Jobs    : {len(all_jobs)} session-stream(s), {n_shanks_total} sort jobs")
-    log.info(f"Log     : {log_file}")
+        log.info(f"GPU {g['index']}   : {g['name']} | VRAM {g['free_gib']:.1f}/{g['total_gib']:.1f} GiB free")
+    log.info(f"Pool    : {pool_summary} — {pool_note}")
+    if pool_warning:
+        log.warning(pool_warning)
+    if sparams.user_quality_overrides:
+        log.warning(f"User override of KS4 quality defaults: {sparams.user_quality_overrides}")
+    log.info("Provenance / effective params:\n" + json.dumps(provenance, indent=2, default=str))
     log.info("=" * 78)
-
-    for j in all_jobs:
-        console.print(
-            f"         [dim]·[/dim] [cyan]{j['animal']}[/cyan]  /  "
-            f"{j['session_name']}  /  {j['stream_name']}"
-        )
-        log.info(f"  {j['animal']}  /  {j['session_name']}  /  {j['stream_name']}")
+    for j in jobs:
+        console.print(f"         [dim]·[/dim] [cyan]{j['animal']}[/cyan]  /  {j['session_name']}  /  {j['stream_name']}")
+        log.info(f"  {j['animal']} / {j['session_name']} / {j['stream_name']}")
 
     all_results: list[dict] = []
-    for idx, job in enumerate(all_jobs, 1):
-        short = job["session_name"].replace(f"{job['animal']}_", "")
+    for idx, job in enumerate(jobs, 1):
         console.print()
-        console.rule(
-            f"[bold cyan]Job {idx}/{len(all_jobs)}  ·  "
-            f"{job['animal']}  ·  {short}[/bold cyan]"
-        )
-        log.info("")
-        log.info(f"{'─' * 78}")
-        log.info(f"Job {idx}/{len(all_jobs)}: {job['animal']} / {job['session_name']}")
-        log.info(f"{'─' * 78}")
-
+        console.rule(f"[bold cyan]Job {idx}/{len(jobs)}  ·  {job['animal']}  ·  "
+                     f"{pc.short_session(job['session_name'], job['animal'])}[/bold cyan]")
+        log.info("─" * 78)
+        log.info(f"Job {idx}/{len(jobs)}: {job['animal']} / {job['session_name']}")
         try:
-            results = run_session(
-                job,
-                output_root=cfg.output_for(job["animal"]),
-                dry_run=args.dry_run,
-                overwrite=args.overwrite,
-                log=log,
-                gpu_pool=gpu_pool,
-            )
-            all_results.extend(results)
+            all_results.extend(run_session(ctx, job, cfg.output_for(job["animal"])))
         except Exception as exc:
             console.print(f"  [bold red]SESSION FAILED:[/bold red] {exc}")
-            log.exception(f"Session {job['session_name']} failed with unhandled exception")
+            log.exception(f"Session {job['session_name']} failed with an unhandled exception")
+            all_results.append({"session_name": job["session_name"], "shank": "-", "n_total_ch": 0,
+                                "n_bad_ch": 0, "n_good_ch": 0, "status": "failed", "n_units": None,
+                                "error": f"session error: {exc}"})
 
-    # Final cross-session OOM retry pass: every other shank in the run is
-    # now done, every sort subprocess has exited, and free VRAM is at its
-    # absolute maximum.  Any shank still marked `oom_deferred` gets one
-    # last serial attempt at quality defaults on whichever GPU has the
-    # most free VRAM (after waiting up to CROSS_SESSION_VRAM_WAIT_S for
-    # the card to free up).
-    cross_session_oom_retry(all_results, log, gpu_free_baseline_gib)
-
-    # Drop transient retry contexts (still present on entries that never
-    # OOMed but had their _retry_ctx set, or in case some path missed it).
+    cross_session_oom_retry(ctx, all_results)
     for r in all_results:
-        r.pop("_retry_ctx", None)
+        r.pop("_retry", None)
 
     console.print()
     console.rule("[bold]Done[/bold]")
     print_summary(all_results, log)
-    print_failure_guidance(all_results, cfg, log)
+    print_failure_guidance(all_results, log)
     console.print(f"\n  [dim]Log saved → {log_file}[/dim]")
-    log.info(f"Log saved: {log_file}")
+    return 3 if any(r["status"] == "failed" for r in all_results) else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

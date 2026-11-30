@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+.pytest_cache/
+slurm/logs/
+kilosort4_output/
+
+# Run configs and personal params files live next to the data, not in the repo.
+config*.yml
+!config.example.yml
+sorting_params*.yml
+!sorting_params.default.yml

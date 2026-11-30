@@ -1,55 +1,33 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# Kilosort4 pipeline configuration
-#
-# Pass this file to 01_run_kilosort4.py and 00_check_environment.py via -f/--file:
-#
-#     conda run -n spikesort python 01_run_kilosort4.py -f config.yml
-#
-# Both YAML (.yml/.yaml) and JSON (.json) are accepted; YAML requires PyYAML.
-# ─────────────────────────────────────────────────────────────────────────────
+# Run config: what to sort and where. Copy next to your data, e.g.
+#   cp config.example.yml /path/to/project/sorting_config.yml
+# and pass it with -f. Keys are documented in README §10.
 
-# Animals to sort.  May be a single ID or a list; each is processed in turn.
 animals:
-  - LUMS0013
-  # - LUMS0014
+  - ANIMAL01
+  # - ANIMAL02
 
-# Path templates.  `{animal}` is substituted per-animal at runtime, so one
-# template covers any number of animals when they share a layout.  If your
-# animals live in different roots, give each one its own config file (or use
-# a path without `{animal}` plus session names that already start with the
-# animal ID — the discovery filter restricts to `{animal}_*` sessions when
-# the path is shared).
-raw_data_path: /mnt/ssd2tb/{animal}/luminose_hf_NPX
-output_path:   /mnt/ssd2tb/{animal}/luminose_hf_kilosort
+# `{animal}` is substituted per animal. Without `{animal}` in raw_data_path,
+# only session folders named `<animal>_*` are used for each animal.
+raw_data_path: /path/to/project/rawdata/{animal}/<raw-folder>
+output_path:   /path/to/project/derivatives/{animal}/kilosort4
 
-# true  → running on the SWC HPC SLURM cluster.
-# false → running on a local workstation (e.g. dev box with one or two GPUs).
-# Affects the end-of-run failure panel: on local, failed shanks are reported
-# with a suggestion to retry on a bigger GPU or on the SWC HPC; on cluster,
-# the suggestion is to request a larger-VRAM GPU partition.
-slurm: false
+# Optional session filter. Each entry is a YYYY-MM-DD date (every session
+# recorded that day) or an exact session folder name. Empty = all sessions.
+# `--session NAME` on the command line replaces this list.
+sessions: []
+#  - 2026-04-29
+#  - ANIMAL01_task_2026-04-30_12-23-43
 
-# Optional: max concurrent shanks per session.
-#   0 = auto (one slot per detected GPU when total VRAM ≥ 16 GiB,
-#             otherwise a single slot pinned to the GPU with the most free
-#             VRAM, so all 4 shanks sort fully serially).
-#   N > 0 = user override (round-robined across detected GPUs).
-# The CLI flag --max-parallel takes precedence over this value.
+# Concurrent shank sorts. 0 = auto: one per GPU with ≥ min_free_vram_gib free.
+# N > 0 = exactly N slots (N = 1 uses the GPU with the most free VRAM).
 max_parallel: 0
 
-# Optional: restrict which sessions are sorted.  Empty / omitted → all
-# discovered sessions are sorted (current default).
-#
-# Each list entry is auto-classified:
-#   - `YYYY-MM-DD` (e.g. 2026-04-29) → substring match against the session
-#     folder name, so every session recorded on that calendar day is
-#     included regardless of recording-start time.
-#   - anything else → exact match against the session folder name.
-#
-# Rules combine with OR — a session passes if it matches any entry.
-# The CLI flag `--session NAME` (single exact name) overrides this list.
-#
-# sessions:
-#   - 2026-04-29
-#   - LUMS0013_luminose_hf_goNogo_2026-04-30_12-23-43
-sessions: []
+# Free VRAM (GiB) a GPU needs at startup to get a slot in auto mode.
+min_free_vram_gib: 10
+
+# Keep sorter_output/recording.dat (the preprocessed binary Phy reads).
+# Needs ≈ raw size × good/total channels of disk per shank.
+keep_recording_dat: true
+
+# Optional sorting-params override file (relative to this file's folder).
+# params_file: sorting_params.yml

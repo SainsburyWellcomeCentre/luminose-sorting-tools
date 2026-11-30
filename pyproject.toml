@@ -1,66 +1,60 @@
-# Build / dependency metadata for the Kilosort4 spike-sorting pipeline.
-#
-# This file is the single source of truth for runtime dependencies; the
-# accompanying `environment.yml` simply creates a conda env with Python +
-# pip and then runs `pip install -e .` against this file.  The same recipe
-# works on local workstations and on the SWC HPC (SLURM) — no separate
-# cluster requirements file.
-#
-# Install:
-#   mamba env create -f environment.yml      # preferred
-#   # or, into an existing env with python>=3.10,<3.13:
-#   pip install -e .
+# Single source of truth for dependencies. Install with uv (see README §3):
+#   UV_PROJECT_ENVIRONMENT=<env-path> uv sync --locked
+# After editing dependencies: `uv lock`, then commit pyproject.toml + uv.lock.
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "luminose-npx-analysis"
-version = "0.1.0"
-description = "Kilosort4 spike-sorting pipeline for Neuropixels 2.0 (4-shank, NP2013) Open Ephys recordings, run via SpikeInterface."
+name = "luminose-sorting-tools"
+version = "0.2.0"
+description = "Kilosort4 spike-sorting pipeline for multi-shank Neuropixels 2.0 Open Ephys recordings, run via SpikeInterface on a workstation or a SLURM cluster."
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
-license = { text = "MIT" }
+requires-python = ">=3.11,<3.13"
 authors = [{ name = "Sthitapati Pati" }]
-keywords = [
-    "neuropixels",
-    "spike-sorting",
-    "kilosort4",
-    "spikeinterface",
-    "electrophysiology",
-    "open-ephys",
-]
+keywords = ["neuropixels", "spike-sorting", "kilosort4", "spikeinterface", "electrophysiology", "open-ephys"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-
-# Versions match the "Hardware & software" table in README.md.  spikeinterface
-# and kilosort are pinned because the pipeline assumes their exact APIs;
-# torch is left unpinned so the kilosort pin chooses a compatible CUDA wheel
-# (the pipeline imports torch directly to enumerate GPUs and check CUDA).
+# spikeinterface and kilosort are pinned: the pipeline relies on their exact
+# APIs and output layout. torch comes from the CUDA wheel index below.
 dependencies = [
     "spikeinterface[full]==0.104.3",
     "kilosort==4.1.7",
+    "neo==0.14.4",             # >=0.14.5 drops load_sync_channel, which SI 0.104.3 still passes
     "torch",
     "numpy",
     "rich",
     "pyyaml",
+    "six",                     # spikeinterface.core.read_python imports it but SI does not declare it
 ]
 
 [project.urls]
-Documentation = "README.md"
-SLURM = "how_to_run_in_slurm.md"
+Homepage = "https://github.com/SainsburyWellcomeCentre/luminose-sorting-tools"
+Documentation = "https://github.com/SainsburyWellcomeCentre/luminose-sorting-tools#readme"
 
-# The repo is a flat collection of scripts (`00_check_environment.py`,
-# `01_run_kilosort4.py`) plus one importable module (`pipeline_config`).
-# Only the module is exposed to setuptools; the leading-digit scripts are
-# invoked by path (`python 01_run_kilosort4.py ...`), not as entry points.
+[dependency-groups]
+dev = ["pytest>=8"]
+
+# Scripts with leading digits are run by path; only the importable modules
+# are packaged.
 [tool.setuptools]
-py-modules = ["pipeline_config"]
+py-modules = ["pipeline_config", "curation"]
+
+# PyTorch CUDA 12.8 wheels: support Blackwell (sm_120) through Volta, and run
+# on NVIDIA drivers >= 570 (older 12.x drivers work via minor-version
+# compatibility for pre-Blackwell GPUs). Change the index name/URL here and
+# re-run `uv lock` if the cluster driver needs another CUDA build.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

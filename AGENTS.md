@@ -1,0 +1,50 @@
+# AGENTS.md
+
+Orientation for coding agents. Users: [README.md](README.md). How it works:
+[docs/architecture.md](docs/architecture.md). Rules, dependencies, tests:
+[docs/development.md](docs/development.md).
+
+**Git:** the maintainer manages git. Never commit, push or rename remotes,
+and never add agent attribution or co-author lines. When work is done, hand
+over the exact git commands.
+
+## What this is
+
+A Kilosort4 (via SpikeInterface 0.104.3) spike-sorting pipeline for
+multi-shank Neuropixels 2.0 Open Ephys recordings. It runs on a GPU
+workstation or as a SLURM array (one task per session). Package name:
+`luminose-sorting-tools`. Environment: uv with `uv.lock`; the venv lives
+outside the repo.
+
+## Files
+
+| File | Role |
+|---|---|
+| `pipeline_config.py` | Run config, sorting params, discovery, GPU slot choice, disk estimate. No torch, and SI only lazily. |
+| `01_run_kilosort4.py` | Pipeline: preprocessing, per-shank sorts in spawned subprocesses, OOM retries, reports |
+| `00_check_environment.py` | Pre-flight checks |
+| `curation.py` | `load_shank(shank_dir) -> (recording, sorting)` |
+| `sorting_params.default.yml` | Only source of sorting defaults (`kilosort4`, `preprocessing`, `spikeinterface`) |
+| `config.example.yml` | Run-config template; users copy it next to their data |
+| `slurm/submit.sh` | Writes the task manifest, prints the disk estimate, runs `sbatch`; `--check` submits the env-check job |
+| `slurm/run_kilosort_array.sbatch`, `slurm/check_environment.sbatch` | Job scripts; source `slurm/_activate_env.sh` (`LST_ENV`) and `slurm/_repo_dir.sh` |
+| `tests/` | pytest, no GPU and no data needed |
+
+## Invariants (full list: docs/development.md)
+
+1. Quality settings are never lowered by the pipeline.
+2. OOM retries use the same parameters, and run only when they can help:
+   Layer 1 only if the GPU was shared, Layer 2 only if free VRAM was below
+   the startup baseline.
+3. One Kilosort4 sort per `spawn` subprocess, pinned with `CUDA_VISIBLE_DEVICES`.
+4. Auto GPU slots come from per-GPU free VRAM ≥ `min_free_vram_gib`.
+5. Atomic, host-aware session lock per `<session>/<stream>/`.
+6. Headless env vars are set at import and in `slurm/_activate_env.sh`.
+7. Exit 3 if any shank failed, after all sessions ran.
+
+## Checks before handing over
+
+`pytest`, and for pipeline changes the manual checklist in
+docs/development.md. Keep README §10 in sync with the CLI and config keys.
+Do not put machine paths, user names, node names, animal IDs or lab paths
+in the tree.
