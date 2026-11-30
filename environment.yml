@@ -1,4 +1,4 @@
-# DEPRECATED conda fallback, kept for one release. Use uv (README §3).
+# DEPRECATED conda fallback, kept for one release. Use uv (README: Install on the HPC / on a workstation).
 # Does not use uv.lock; torch comes from PyPI's default CUDA build.
 #   mamba env create -f environment.yml && conda activate luminose-sorting-tools
 name: luminose-sorting-tools

@@ -106,8 +106,28 @@ Run after changing pipeline code, with a run config outside the repo:
 - `README.md` (users), `docs/architecture.md` (how it works), this file
   (rules), `AGENTS.md` (orientation). State each fact in one place and link
   to it from the others.
-- When a CLI flag, config key, params section or `submit.sh` option
-  changes, update README §10 and the `--help` text together.
+- README layout, in this order: How it works · Requirements · Configuration
+  (shared by both environments) · Running on the HPC (SLURM) · Running on a
+  workstation · Outputs and curation · Troubleshooting (HPC, workstation,
+  either) · Reference. Keep HPC and workstation material in their own
+  sections, HPC first. Content that applies to both goes in the shared
+  sections and is linked from the two run sections.
+- Link to sections by name (e.g. "README: Reference"), never by number, in
+  docs, code comments and messages.
+- When a CLI flag, config key, params section, exit code or `submit.sh`
+  option changes, update README "Reference" and the `--help` text together.
+
+### Writing style for user docs
+
+- Plain language and short sentences, but keep every technical detail: the
+  exact key, flag, path, number and command.
+- Explain why when it isn't obvious, in one clause.
+- Lead into lists and tables with a sentence; don't start a section with a
+  bare fragment.
+- Don't prescribe workflow habits the pipeline doesn't need (e.g. tmux,
+  where to keep the config, which editor to use). State the requirement and
+  let users organise their own work.
+- Commands must be copy-pasteable, with `<placeholders>` for user values.
 - When OOM, GPU-slot, lock or disk logic changes, update architecture.md
   and, if a rule changed, the invariants above.
 

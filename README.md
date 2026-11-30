@@ -1,292 +1,365 @@
 # luminose-sorting-tools
 
-Kilosort4 spike sorting for multi-shank Neuropixels 2.0 recordings (Open
-Ephys Binary), run through SpikeInterface on a GPU workstation or a SLURM
-cluster. One run config drives both.
+Spike sorting for multi-shank Neuropixels 2.0 recordings made with Open
+Ephys. SpikeInterface prepares each recording and Kilosort4 sorts it, one
+shank at a time. You can run it on the SWC HPC cluster (SLURM) or on a
+workstation with an NVIDIA GPU. Both use the same config file.
 
-1. [What it does](#1-what-it-does)
-2. [Requirements](#2-requirements)
-3. [Install](#3-install)
-4. [Configure](#4-configure)
-5. [Check the environment](#5-check-the-environment)
-6. [Run](#6-run)
-7. [Monitor and logs](#7-monitor-and-logs)
-8. [Outputs and curation](#8-outputs-and-curation)
-9. [Troubleshooting](#9-troubleshooting)
-10. [Reference](#10-reference)
+**Contents**
 
-Developer material: [docs/architecture.md](docs/architecture.md),
-[docs/development.md](docs/development.md).
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Configuration](#configuration)
+- [Running on the HPC (SLURM)](#running-on-the-hpc-slurm)
+- [Running on a workstation](#running-on-a-workstation)
+- [Outputs and curation](#outputs-and-curation)
+- [Troubleshooting](#troubleshooting)
+- [Reference](#reference)
+
+For developers: [docs/architecture.md](docs/architecture.md) explains the
+internals and [docs/development.md](docs/development.md) covers rules,
+dependencies and tests.
 
 ---
 
-## 1. What it does
+## How it works
 
-For every session (one Open Ephys `Record Node *` folder) and every
-Neuropixels stream in it:
+The pipeline looks for sessions in your raw data folder. A session is a
+folder that contains an Open Ephys `Record Node *` folder. Each Neuropixels
+probe in a session (a "stream") is processed separately, in three steps:
 
-1. `phase_shift`: corrects the NP2.0 ADC multiplexing delay between channels.
-2. Bad-channel detection **per shank** on a 300–9000 Hz band-passed copy
-   (`coherence+psd`). Detection across all shanks at once flags most
-   channels, because channels on different shanks are not coherent.
-3. One Kilosort4 sort per shank on the remaining channels, at Kilosort4's
-   clustering quality defaults. Kilosort4 does its own high-pass filter,
-   CAR, whitening and drift correction, so these are not applied beforehand.
+1. **Phase-shift correction.** An NP2.0 probe does not sample all of its
+   channels at the same moment; its ADCs read them in turn. SpikeInterface's
+   `phase_shift` moves every channel onto a common sampling time, so a spike
+   lines up across channels.
+2. **Bad-channel detection, one shank at a time.** Each shank is checked on
+   its own with SpikeInterface's `coherence+psd` method, using a copy of the
+   data band-passed to 300–9000 Hz. Dead, noisy and out-of-brain channels
+   are removed. It has to run per shank: channels on different shanks
+   record different signals, so checking the whole probe at once marks most
+   channels as bad.
+3. **Kilosort4, one sort per shank.** Each shank is sorted using its good
+   channels only. Kilosort4 does its own high-pass filtering, common average
+   referencing, whitening and drift correction, so the pipeline does not do
+   these first.
 
-Shanks sort in parallel across GPUs. A sort that runs out of GPU memory is
-retried later at the same settings; quality settings are never lowered
-([architecture](docs/architecture.md#oom-retries)). Sorted shanks are
-skipped on reruns.
+Around these steps:
 
-## 2. Requirements
+- Shanks are sorted in parallel when there is enough GPU memory.
+- A sort that runs out of GPU memory is retried later with the same
+  settings. The pipeline never lowers Kilosort4's quality settings to make a
+  sort fit ([details](docs/architecture.md#oom-retries)).
+- Shanks that are already sorted are skipped on the next run, so an
+  interrupted run can simply be started again.
+- Before sorting, the pipeline estimates the disk space it needs and
+  compares that with the free space.
+
+## Requirements
 
 | | |
 |---|---|
-| Data | Open Ephys Binary, `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/Neuropix-*/` |
-| GPU | NVIDIA, about 10 GiB free VRAM per concurrent shank sort ([`min_free_vram_gib`](#run-config-keys)) |
-| Driver | NVIDIA driver with CUDA 12.8 support (R570 or newer) |
-| Disk | About the raw session size per session when `keep_recording_dat: true` ([§8](#8-outputs-and-curation)); checked before sorting |
-| Software | Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/); uv installs Python 3.11 and all packages |
+| Data | Open Ephys Binary: `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/Neuropix-*/` |
+| GPU | NVIDIA, with about 10 GiB of free memory for each shank sorted at the same time (setting: [`min_free_vram_gib`](#run-config-keys)) |
+| Driver | An NVIDIA driver that supports CUDA 12.8 (version R570 or newer) |
+| Disk | About the raw size of each session, when `keep_recording_dat: true` (see [Outputs](#outputs-and-curation)) |
+| Software | Linux and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv installs Python 3.11 and every package. |
 
-A sort uses one GPU. VRAM cannot be pooled across GPUs, so more GPUs means
-more shanks in parallel, not more memory per shank.
+Each sort runs on a single GPU. GPU memory cannot be shared across cards, so
+extra GPUs let more shanks run at once. They do not give a single shank
+more memory.
 
-## 3. Install
+## Configuration
 
-Install uv: <https://docs.astral.sh/uv/getting-started/installation/>
-(on the HPC: `module load uv`; check the name with `module avail uv`).
+The pipeline reads two files.
 
-**HPC only, once:** keep uv's cache and Python builds out of the home quota
-by adding these lines to `~/.bashrc` or `~/.zshrc`. They are uv's own
-storage settings and apply to all uv use. Nothing project-specific goes in
-shell rc files.
-
-```bash
-export UV_CACHE_DIR=/ceph/python_envs/$USER/.uv-cache           # same filesystem as envs → hardlinks
-export UV_PYTHON_INSTALL_DIR=/ceph/python_envs/$USER/.uv-python  # visible from compute nodes
-```
-
-Clone and install. The environment lives outside the repo:
+**1. The run config: what to sort and where to write the results.** Start
+from the example and keep the copy wherever suits you, for example next to
+the data:
 
 ```bash
-git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git
-cd luminose-sorting-tools
-
-# HPC (login node)
-UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked
-source /ceph/python_envs/$USER/luminose-sorting-tools/bin/activate
-
-# Workstation
-UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
-source ~/python_envs/luminose-sorting-tools/bin/activate
+cp config.example.yml /path/to/project/sorting_config.yml
 ```
 
-- Set `UV_PROJECT_ENVIRONMENT` inline as shown. Do not export it: an
-  exported value would apply to every uv project.
-- Confirm with SWC scientific computing that `/ceph/python_envs` is the
+Then set three keys:
+
+```yaml
+animals: [ANIMAL01]
+raw_data_path: /path/to/project/rawdata/{animal}/<raw-folder>
+output_path:   /path/to/project/derivatives/{animal}/kilosort4
+```
+
+`{animal}` is replaced by each animal ID in turn. The `rawdata/` and
+`derivatives/` layout is only an example; any folder layout works. All
+other keys are optional ([list](#run-config-keys)).
+
+**2. Sorting parameters (optional): how to sort.** The defaults are in
+`sorting_params.default.yml`. To change some of them, write a small file
+containing only those keys:
+
+```yaml
+# /path/to/project/sorting_params.yml
+kilosort4:
+  nblocks: 1
+```
+
+To use it, add `params_file: sorting_params.yml` to the run config (the
+path is relative to the run config's folder), or pass `--params PATH` on
+the command line. Your file is merged over the defaults. See
+[Sorting-params file](#sorting-params-file) for the sections and how
+merging works.
+
+**Choosing sessions.** By default every session is sorted. To narrow this
+down, list dates (`2026-04-29` matches every session recorded that day)
+and/or exact folder names under `sessions:` in the run config. For a single
+run, `--session NAME` replaces that list.
+
+---
+
+## Running on the HPC (SLURM)
+
+On the cluster, each session becomes one job in a SLURM job array. Each job
+gets its own GPU and sorts all the shanks of its session. You submit from a
+login node with `slurm/submit.sh`.
+
+### Install on the HPC
+
+You only need to do this once.
+
+1. **Load uv:** `module load uv`. If that name doesn't work, check
+   `module avail uv`.
+
+2. **Keep uv's files out of your home quota.** Add these two lines to
+   `~/.bashrc` (or `~/.zshrc`). They tell uv where to put its download cache
+   and its Python installs, and they apply to every project you use uv
+   with:
+
+   ```bash
+   export UV_CACHE_DIR=/ceph/python_envs/$USER/.uv-cache           # same filesystem as the envs, so uv can hardlink
+   export UV_PYTHON_INSTALL_DIR=/ceph/python_envs/$USER/.uv-python  # compute nodes can see it
+   ```
+
+3. **Clone the repo and create the environment:**
+
+   ```bash
+   git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git
+   cd luminose-sorting-tools
+   UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked
+   source /ceph/python_envs/$USER/luminose-sorting-tools/bin/activate
+   ```
+
+Notes:
+
+- `UV_PROJECT_ENVIRONMENT` tells uv where to build the environment. Set it
+  on the command line as shown rather than exporting it: an exported value
+  would apply to every uv project you use.
+- Jobs only need to activate the environment; they don't load the uv
+  module.
+- The environment can live somewhere else. Use that path in step 3, then
+  give it to each submission: `LST_ENV=<path> slurm/submit.sh ...`.
+- SWC scientific computing can confirm whether `/ceph/python_envs` is the
   right place for environments.
-- SLURM jobs only activate the venv. Compute nodes do not need `module load uv`.
-- Another location also works: use that path above, and pass
-  `LST_ENV=<path>` when you submit, e.g. `LST_ENV=<path> slurm/submit.sh ...`.
-- Update after a `git pull`: re-run the same `uv sync --locked` line.
-- `environment.yml` (conda) is still there as a fallback for this release
-  only. It does not use the lock file.
+- To update after a `git pull`, run the same `uv sync --locked` line again.
 
-## 4. Configure
+### Check the setup on the HPC
 
-There are two files:
-
-- **Run config:** what to sort and where. Copy the example next to the
-  data, not into the repo:
-
-  ```bash
-  cp config.example.yml /path/to/project/sorting_config.yml
-  ```
-
-  Set `animals`, `raw_data_path` and `output_path`. The example uses this
-  layout:
-
-  ```yaml
-  raw_data_path: /path/to/project/rawdata/{animal}/<raw-folder>
-  output_path:   /path/to/project/derivatives/{animal}/kilosort4
-  ```
-
-  The pipeline works with any layout. All keys: [§10](#run-config-keys).
-
-- **Sorting params (optional):** how to sort. Defaults are in
-  `sorting_params.default.yml`. To change any of them, create a file with
-  only the keys you want to change and point `params_file:` at it, or pass
-  `--params PATH`:
-
-  ```yaml
-  # /path/to/project/sorting_params.yml
-  kilosort4:
-    nblocks: 1
-  ```
-
-  [§10](#sorting-params-file) lists the sections and how files are merged.
-
-To choose sessions, use `sessions:` in the run config (dates and/or exact
-folder names) or `--session NAME` for one run. Check the selection with:
-
-```bash
-python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --list-tasks
-```
-
-## 5. Check the environment
-
-`00_check_environment.py` checks package versions against `pyproject.toml`,
-every GPU's free VRAM, the config and params files, that the output root is
-writable, session discovery and disk space. It exits 1 if something
-required is missing.
-
-**Workstation:**
-
-```bash
-python 00_check_environment.py -f /path/to/project/sorting_config.yml
-```
-
-**HPC, batch (recommended):** runs on a GPU node, prints the task list, and
-with `DRY_RUN_FIRST=1` also dry-runs the first task.
+The environment check runs on a GPU node. It checks package versions against
+`pyproject.toml`, every GPU's free memory, your config and params files,
+that the output folder is writable, which sessions are found, and the disk
+space. It then lists the sessions that would be submitted:
 
 ```bash
 slurm/submit.sh --check /ceph/<lab>/<project>/sorting_config.yml
-DRY_RUN_FIRST=1 slurm/submit.sh --check /ceph/<lab>/<project>/sorting_config.yml
 cat slurm/logs/check_<jobid>.out
 ```
 
-**HPC, interactive:**
+Put `DRY_RUN_FIRST=1` in front of the command to also do a dry run of the
+first session. A dry run finds bad channels without sorting; 2–15 % bad
+channels per shank is typical.
+
+To check interactively instead:
 
 ```bash
 srun --partition=gpu --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=00:30:00 --pty bash
 source /ceph/python_envs/$USER/luminose-sorting-tools/bin/activate
 cd luminose-sorting-tools
 python 00_check_environment.py -f /ceph/<lab>/<project>/sorting_config.yml
+python 01_run_kilosort4.py -f /ceph/<lab>/<project>/sorting_config.yml --dry-run
 ```
 
-Then check bad-channel counts without sorting. A dry run needs no GPU:
-
-```bash
-python 01_run_kilosort4.py -f <config> --dry-run
-```
-
-2–15 % bad channels per shank is typical.
-
-## 6. Run
-
-### 6a. Workstation
-
-```bash
-tmux new -s sorting
-source ~/python_envs/luminose-sorting-tools/bin/activate
-cd luminose-sorting-tools
-python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml
-# detach: Ctrl-b d · reattach: tmux attach -t sorting
-```
-
-- If the estimated disk need exceeds the free space at `output_path`, the
-  run stops before sorting and asks for another output path (used for this
-  run; it prints the config line to make it permanent). Without a terminal
-  it exits instead.
-- Run one instance per session. A `.sort.lock` in each
-  `<session>/<stream>/` folder refuses a second run on the same session.
-  To give separate instances different GPUs, set `CUDA_VISIBLE_DEVICES`
-  per instance.
-- Useful flags: `--session NAME`, `--overwrite`, `--max-parallel N`,
-  `--params PATH` ([§10](#cli-01_run_kilosort4py)).
-
-### 6b. HPC (SLURM)
+### Submit
 
 ```bash
 cd luminose-sorting-tools
 slurm/submit.sh /ceph/<lab>/<project>/sorting_config.yml
 ```
 
-`submit.sh` writes the task list to `slurm/logs/<timestamp>_tasks.txt` (one
-`<animal>/<session>` per line), prints the disk estimate and free space,
-then submits one array task per line. Each task sorts all shanks of its
-session. The task list is fixed at submit time, so sessions added later do
-not shift the indices.
+`submit.sh` does four things:
 
-Change resources for one submission. Defaults are in
-`slurm/run_kilosort_array.sbatch`: `gpu` partition, 1 GPU, 8 CPUs, 64 GB,
-24 h.
+1. Writes the list of sessions to `slurm/logs/<timestamp>_tasks.txt`, one
+   `<animal>/<session>` per line. Each line becomes one array job. Because
+   the list is fixed when you submit, sessions added later can't change
+   which job sorts which session.
+2. Prints the estimated disk space needed and the free space.
+3. Submits the array with `sbatch`.
+4. Prints the job ID and where the logs will go.
+
+**Resources.** By default each job gets the `gpu` partition, 1 GPU, 8 CPUs,
+64 GB of RAM and 24 hours. These defaults are at the top of
+`slurm/run_kilosort_array.sbatch`. To change them for one submission, pass
+the matching flags:
 
 ```bash
 slurm/submit.sh --gres gpu:<type>:1 --time 48:00:00 --mem 128G <config>
-slurm/submit.sh <config> -- --overwrite          # arguments after -- go to every task
 ```
 
-- Re-run one session: `slurm/submit.sh <config> -- --session <name>` also
-  submits one task per session in the config. Instead, set `sessions:` to
-  that session in a copy of the config, or use the raw `sbatch` form below
-  with a one-line task file.
-- To use the default 1-GPU allocation, keep `max_parallel: 0` (auto). To
-  sort shanks in parallel inside a task, request a GPU with enough memory
-  and pass `-- --max-parallel N`.
-- Raw `sbatch` without `submit.sh` (it requires an array and a task file):
+**Pipeline options.** Anything after `--` goes to `01_run_kilosort4.py` in
+every job, for example `slurm/submit.sh <config> -- --overwrite`.
 
-  ```bash
-  mkdir -p slurm/logs
-  python 01_run_kilosort4.py -f <config> --list-tasks > slurm/logs/tasks.txt
-  sbatch --array=0-$(( $(wc -l < slurm/logs/tasks.txt) - 1 )) \
-         --export=ALL,CONFIG_FILE=<abs-config>,TASK_FILE=$PWD/slurm/logs/tasks.txt,REPO_DIR=$PWD \
-         --output=slurm/logs/ks4_%A_%a.out --error=slurm/logs/ks4_%A_%a.err \
-         slurm/run_kilosort_array.sbatch
-  ```
+**Parallel shanks.** With one GPU per job and `max_parallel: 0` (auto), the
+shanks of a session are sorted one after another. To sort them in parallel,
+request a GPU with enough memory and add `-- --max-parallel N`.
 
-## 7. Monitor and logs
+**Re-running one session.** The array is built from the config's session
+list, so passing `-- --session <name>` would still submit one job per
+session. Instead, point `sessions:` at that one session (in a copy of the
+config if you like) and submit that.
 
-| What | Where |
-|---|---|
-| Run log (whole run) | `<output_path of first animal>/logs/run_kilosort4_<timestamp>_<job or pid>.log` |
-| Session log | `<output>/<session>/<stream>/logs/sort_<timestamp>_<job or pid>.log` |
-| SLURM stdout/stderr | `slurm/logs/ks4_<jobid>_<index>.out` / `.err` |
-| Per-shank outcome, versions, params, VRAM per attempt | `<output>/<session>/<stream>/preprocessing_report.json` |
+**Without submit.sh.** The job script needs an array and a task file:
 
 ```bash
-squeue -u $USER                                   # queued / running
-sacct -j <jobid> --format=JobID,State,ExitCode,Elapsed,MaxRSS
-tail -f slurm/logs/ks4_<jobid>_<index>.out
-nvidia-smi                                        # workstation GPU use
+mkdir -p slurm/logs
+python 01_run_kilosort4.py -f <config> --list-tasks > slurm/logs/tasks.txt
+sbatch --array=0-$(( $(wc -l < slurm/logs/tasks.txt) - 1 )) \
+       --export=ALL,CONFIG_FILE=<absolute-config-path>,TASK_FILE=$PWD/slurm/logs/tasks.txt,REPO_DIR=$PWD \
+       --output=slurm/logs/ks4_%A_%a.out --error=slurm/logs/ks4_%A_%a.err \
+       slurm/run_kilosort_array.sbatch
 ```
 
-Exit codes: `0` ok · `1` setup error (no CUDA, no sessions, not enough disk
-without a terminal) · `3` at least one shank `failed`. All other shanks and
-sessions finish before the run exits, and a skipped shank is not a failure.
-In `sacct`, a task that exited with 3 shows `FAILED` with `ExitCode 3:0`.
+### Monitor on the HPC
 
-## 8. Outputs and curation
+```bash
+squeue -u $USER                                          # queued and running jobs
+sacct -j <jobid> --format=JobID,State,ExitCode,Elapsed,MaxRSS
+tail -f slurm/logs/ks4_<jobid>_<index>.out               # one job's output
+```
+
+A job that ends with exit code 3 had at least one shank fail; `sacct`
+shows it as `FAILED` with `ExitCode 3:0`. The pipeline's own logs are
+described under [Logs](#logs), and all exit codes under
+[Exit codes](#exit-codes).
+
+---
+
+## Running on a workstation
+
+### Install on a workstation
+
+Install uv by following
+<https://docs.astral.sh/uv/getting-started/installation/>. Then:
+
+```bash
+git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git
+cd luminose-sorting-tools
+UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
+source ~/python_envs/luminose-sorting-tools/bin/activate
+```
+
+`UV_PROJECT_ENVIRONMENT` tells uv where to build the environment. Set it on
+the command line as shown rather than exporting it, so it doesn't apply to
+your other uv projects. Any location works. To update after a `git pull`,
+run the same `uv sync --locked` line again.
+
+`environment.yml` (conda) still works as a fallback for this release. It
+does not use the lock file.
+
+### Check the setup on a workstation
+
+```bash
+python 00_check_environment.py -f /path/to/project/sorting_config.yml
+python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --list-tasks
+python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --dry-run
+```
+
+- The environment check covers package versions, every GPU's free memory,
+  the config and params files, the output folder, session discovery and
+  disk space. It exits with code 1 if something required is missing.
+- `--list-tasks` prints the sessions that would be sorted.
+- `--dry-run` finds bad channels without sorting, and needs no GPU. 2–15 %
+  bad channels per shank is typical.
+
+### Run
+
+```bash
+python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml
+```
+
+What to expect:
+
+- **Disk space.** If the estimated need is larger than the free space at
+  `output_path`, the run stops before sorting. It asks you for a different
+  output folder, which it uses for this run only, and prints the config line
+  to make the change permanent. When no terminal is attached (for example,
+  output redirected from a script), it exits instead.
+- **One run per session at a time.** While a session is being sorted, its
+  `<session>/<stream>/` folder holds a `.sort.lock` file. A second run that
+  reaches the same session skips it. To split GPUs between two runs, start
+  each with a different `CUDA_VISIBLE_DEVICES`.
+- **Common options:** `--session NAME`, `--overwrite`, `--max-parallel N`,
+  `--params PATH` ([all options](#01_run_kilosort4py-options)).
+
+### Monitor on a workstation
+
+The terminal shows progress, and the same information goes to the log
+files described under [Logs](#logs). `nvidia-smi` shows GPU use. The exit
+code tells you how the run ended ([Exit codes](#exit-codes)).
+
+---
+
+## Outputs and curation
+
+### Folder layout
 
 ```
 <output_path>/
   logs/run_kilosort4_<tag>.log
   <session>/<stream>/                    e.g. Neuropix-PXI-110.ProbeA
-    preprocessing_report.json            per-shank status, units, attempts, provenance
+    preprocessing_report.json            per-shank status, unit counts, attempts, provenance
     logs/sort_<tag>.log
     .sort.lock                           only while a run is sorting this session
     shank<N>/
-      bad_channels.json                  bad channels only: {"CH12": "dead", ...}
+      bad_channels.json                  bad channels only, e.g. {"CH12": "dead"}
       kilosort4/
-        spikeinterface_recording.json    lazy recipe for the sorted recording
+        spikeinterface_recording.json    recipe to rebuild the sorted recording from the raw data
         sorter_output/                   Kilosort4 / Phy files
-          params.py                      dat_path = 'recording.dat' (relative)
-          recording.dat                  with keep_recording_dat: true
+          params.py                      dat_path = 'recording.dat' (relative path)
+          recording.dat                  present when keep_recording_dat: true
           spike_times.npy, spike_clusters.npy, cluster_KSLabel.tsv, ...
 ```
 
-`recording.dat` is the data Kilosort4 sorted (phase-shifted, bad channels
-removed, int16, not filtered). Its size is about raw size × good channels /
-all channels. `params.py` points to it by a relative path, so the
-`sorter_output/` folder stays usable after it is moved. With
-`keep_recording_dat: false` the file is deleted after sorting, which saves
-the disk space, but Phy then cannot show waveforms or traces.
+**`recording.dat`** is the exact data Kilosort4 sorted: phase-shifted, bad
+channels removed, int16, not filtered. It takes about raw size × good
+channels ÷ all channels per shank. `params.py` points to it by a relative
+path, so `sorter_output/` keeps working when you move it, as long as you
+move the folder as a whole. With `keep_recording_dat: false` the file is
+deleted after sorting. That saves the disk space, but Phy then cannot show
+waveforms or traces.
 
-Bad-channel labels: `dead` (flat or disconnected), `noise` (high-amplitude
+**Bad-channel labels:** `dead` (flat or disconnected), `noise` (very high
 noise), `out` (outside the brain).
 
-**Phy.** Use a separate small environment, because Phy's Qt pins clash
-with this project's packages:
+### Logs
+
+| Log | Location |
+|---|---|
+| Whole run | `<output_path of the first animal>/logs/run_kilosort4_<timestamp>_<job or pid>.log` |
+| One session | `<output>/<session>/<stream>/logs/sort_<timestamp>_<job or pid>.log` |
+| SLURM job output | `slurm/logs/ks4_<jobid>_<index>.out` and `.err` |
+| Per-shank results, versions, parameters, GPU memory per attempt | `<output>/<session>/<stream>/preprocessing_report.json` |
+
+### Curating with Phy
+
+Phy needs its own small environment, because its Qt requirements clash with
+this project's packages:
 
 ```bash
 uv venv ~/python_envs/phy --python 3.11
@@ -295,63 +368,85 @@ uv pip install --pre phy
 phy template-gui <output>/<session>/<stream>/shank0/kilosort4/sorter_output/params.py
 ```
 
-**spikeinterface-gui via a SortingAnalyzer.** Build the analyzer in this
-project's environment:
+### Curating with spikeinterface-gui
+
+Build a SortingAnalyzer in this project's environment:
 
 ```python
 import spikeinterface.full as si
 from curation import load_shank
 
 shank = "<output>/<session>/<stream>/shank0"
-rec, sorting = load_shank(shank)                 # KSLabel kept as a unit property
+rec, sorting = load_shank(shank)                 # keeps Kilosort's KSLabel
 rec = si.common_reference(si.bandpass_filter(rec, freq_min=300, freq_max=6000))
 an = si.create_sorting_analyzer(sorting, rec, format="binary_folder", folder=f"{shank}/analyzer")
 an.compute(["random_spikes", "waveforms", "templates", "noise_levels", "spike_amplitudes",
             "unit_locations", "correlograms", "template_similarity", "quality_metrics"])
 ```
 
-Open it from a separate environment: `uv pip install "spikeinterface==0.104.3"
-spikeinterface-gui PySide6`, then `sigui <shank>/analyzer`.
+Then open it from a separate environment with
+`uv pip install "spikeinterface==0.104.3" spikeinterface-gui PySide6`
+and `sigui <shank>/analyzer`.
 
-**Plain Python.** `load_shank(shank_dir)` returns `(recording, sorting)`.
-Without `recording.dat`, the recording is rebuilt from the raw data. If the
-raw data moved, pass `path_map={"/old/prefix": "/new/prefix"}`.
+### Working in Python
 
-## 9. Troubleshooting
+`load_shank(shank_dir)` from `curation.py` returns `(recording, sorting)`.
+If `recording.dat` was deleted, the recording is rebuilt from the raw data.
+If the raw data has moved since sorting, pass
+`path_map={"/old/prefix": "/new/prefix"}`.
 
-| Symptom | Env | Cause | Fix |
-|---|---|---|---|
-| `CUDA not available — aborting` | both | CPU-only torch, wrong env, or the driver is too old for CUDA 12.8 | Activate the env; `nvidia-smi` (driver R570+); run `00_check_environment.py`. On the HPC, run on a GPU node. |
-| Shank `FAILED` … `CUDA OOM at quality defaults` | workstation | GPU too small for this shank, or other processes hold VRAM | `nvidia-smi`, free the GPU, re-run (completed shanks are skipped); else use a larger GPU or the HPC |
-| same | HPC | Allocated GPU too small | `slurm/submit.sh --gres gpu:<larger-type>:1 <config> -- --session <name>` |
-| `WARN … below min_free_vram_gib` at start | both | No GPU has the configured free VRAM | Free VRAM or accept the risk. Lower `min_free_vram_gib` only if this recording is known to fit. |
-| `SKIP <session>: locked by host … PID …` | both | Another run is sorting that session, or a run on another node died | Wait; if that process is gone, run the printed `rm '<lock>'`. Same-host stale locks are removed automatically. |
-| `Not enough disk space under …` | workstation | Estimated need > free space | Give another output path at the prompt, free space, or set `keep_recording_dat: false` |
-| Session missing from `--list-tasks` | both | Path, `animals` or `sessions` filter, no `Record Node *`, or no Neuropixels stream | The reason is printed on stderr; fix the config |
-| `unknown kilosort4 keys [...]` | both | Typo or unsupported key in a params file | Use a key from the printed list |
-| Package `FAIL … pyproject.toml pins …` | both | Env out of date | Re-run the `uv sync --locked` line from §3 |
-| `No virtual environment at …` | HPC | Env not installed at the default path | Install it (§3) or pass `LST_ENV=<path>` |
-| `Not an array job` / `TASK_FILE is not set` | HPC | `sbatch` called directly | Use `slurm/submit.sh`, or see the raw form in §6b |
-| `Could not load the Qt platform plugin "xcb"` | both | Plotting without a display | Both scripts set `QT_QPA_PLATFORM=offscreen` and `MPLBACKEND=Agg`; export them if you call Kilosort4 yourself |
-| Phy shows no waveforms | both | `recording.dat` deleted (`keep_recording_dat: false`) or `sorter_output/` split up | Re-sort that shank with `--overwrite` and `keep_recording_dat: true`; move `sorter_output/` as a whole |
-| Rerun prints `SKIPPED` | both | Shank already sorted | Expected; `--overwrite` re-sorts |
+---
 
-## 10. Reference
+## Troubleshooting
 
-### CLI: `01_run_kilosort4.py`
+### On the HPC
 
-| Flag | Effect |
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| `No virtual environment at …` | No environment at the default path | Install it ([Install on the HPC](#install-on-the-hpc)) or pass `LST_ENV=<path>` |
+| `Not an array job` or `TASK_FILE is not set` | The job script was given to `sbatch` directly | Use `slurm/submit.sh`, or the [raw sbatch form](#submit) |
+| Shank `FAILED` with `CUDA OOM at quality defaults` | The allocated GPU is too small for that shank | Re-submit on a bigger GPU: `slurm/submit.sh --gres gpu:<larger-type>:1 <config>`, with `sessions:` set to that session |
+| `CUDA not available` | Running on a node without a GPU | Run inside a GPU job (`srun` or `sbatch`) |
+
+### On a workstation
+
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| Shank `FAILED` with `CUDA OOM at quality defaults` | The GPU is too small for that shank, or other programs are using its memory | Check `nvidia-smi`, free the GPU and run again (finished shanks are skipped). Otherwise use a bigger GPU or the HPC. |
+| `Not enough disk space under …` | The estimated need is larger than the free space | Give another folder at the prompt, free some space, or set `keep_recording_dat: false` |
+| `CUDA not available` | Wrong environment, CPU-only torch, or a driver too old for CUDA 12.8 | Activate the environment, check `nvidia-smi` (driver R570 or newer), and run `00_check_environment.py` |
+
+### Either
+
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| `WARN … below min_free_vram_gib` at start | No GPU has the configured amount of free memory | Free GPU memory, or continue knowing shanks may run out of memory. Lower `min_free_vram_gib` only if you know the recording fits. |
+| `SKIP <session>: locked by host … PID …` | Another run is sorting that session, or a run on another machine stopped without cleaning up | Wait. If that process is gone, run the `rm '<lock>'` command printed in the message. Locks left by dead processes on the same machine are removed automatically. |
+| A session is missing from `--list-tasks` | Wrong path, `animals` or `sessions`, no `Record Node *` folder, or no Neuropixels stream | The reason is printed on stderr; fix the config |
+| `unknown kilosort4 keys [...]` | Typo or unsupported key in a params file | Use a key from the printed list |
+| Package `FAIL … pyproject.toml pins …` in the check | The environment is out of date | Re-run the `uv sync --locked` line from the install steps |
+| `Could not load the Qt platform plugin "xcb"` | Kilosort4 tried to open a plot window without a display | The scripts set `QT_QPA_PLATFORM=offscreen` and `MPLBACKEND=Agg` already; set them yourself if you call Kilosort4 directly |
+| Phy shows no waveforms | `recording.dat` was deleted, or `sorter_output/` was split up | Keep `sorter_output/` together. To get the file back, re-sort that shank with `--overwrite` and `keep_recording_dat: true`. |
+| A rerun prints `SKIPPED` | The shank is already sorted | Nothing to fix; `--overwrite` sorts it again |
+
+---
+
+## Reference
+
+### `01_run_kilosort4.py` options
+
+| Option | What it does |
 |---|---|
 | `-f, --file, --config PATH` | Run config (required) |
-| `--params PATH` | Sorting-params file; replaces `params_file` from the run config |
-| `--dry-run` | Preprocess and detect bad channels only; writes `bad_channels.json`; no CUDA needed |
-| `--overwrite` | Re-sort shanks that already have output |
-| `--animal ID` | Only this animal (must be in `animals`) |
+| `--params PATH` | Sorting-params file; used instead of the run config's `params_file` |
+| `--dry-run` | Detect bad channels and write `bad_channels.json`, but don't sort; no GPU needed |
+| `--overwrite` | Sort shanks again even if they already have results |
+| `--animal ID` | Only this animal (it must be listed in `animals`) |
 | `--session NAME` | Only this exact session folder; replaces `sessions` |
-| `--max-parallel N` | Overrides `max_parallel` |
-| `--min-free-vram GIB` | Overrides `min_free_vram_gib` |
-| `--list-tasks` | Print `<animal>/<session>` per line and exit (fast; no GPU) |
-| `--estimate-disk` | Print the per-session and total disk estimate and free space, then exit |
+| `--max-parallel N` | Replaces `max_parallel` |
+| `--min-free-vram GIB` | Replaces `min_free_vram_gib` |
+| `--list-tasks` | Print one `<animal>/<session>` per line and exit (fast, no GPU) |
+| `--estimate-disk` | Print the disk space needed per session and in total, plus the free space, then exit |
 
 `00_check_environment.py` takes only `-f`.
 
@@ -359,48 +454,58 @@ raw data moved, pass `path_map={"/old/prefix": "/new/prefix"}`.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `animals` | required | Animal ID or list of IDs |
-| `raw_data_path` | required | Folder containing session folders; `{animal}` is substituted. Without `{animal}`, only `<animal>_*` folders are used for each animal. |
-| `output_path` | required | Output root; `{animal}` is substituted |
-| `sessions` | `[]` | Filter: `YYYY-MM-DD` (every session that day) or exact folder names; combined with OR; empty = all |
-| `max_parallel` | `0` | `0` = one slot per GPU with ≥ `min_free_vram_gib` free; if none has that much, one slot on the GPU with most free VRAM and a warning. `N` = N slots, most-free GPU first, round-robin (`1` = serial on the most-free GPU). |
-| `min_free_vram_gib` | `10` | Free VRAM a GPU needs at startup to get an auto slot. A 10 GB card (~9.4 GiB free) is flagged as marginal. |
-| `keep_recording_dat` | `true` | Keep `sorter_output/recording.dat` for Phy ([§8](#8-outputs-and-curation)) |
-| `params_file` | none | Sorting-params override file, relative to the run config's folder |
+| `animals` | required | One animal ID or a list of them |
+| `raw_data_path` | required | Folder that contains the session folders; `{animal}` is replaced by each ID. Without `{animal}`, each animal only gets the session folders whose names start with `<animal>_`. |
+| `output_path` | required | Where results go; `{animal}` is replaced by each ID |
+| `sessions` | `[]` | Which sessions to sort: `YYYY-MM-DD` dates (every session that day) or exact folder names. A session is sorted if it matches any entry. Empty means all sessions. |
+| `max_parallel` | `0` | How many shanks to sort at once. `0` (auto): one per GPU with at least `min_free_vram_gib` free; if no GPU has that much, one shank at a time on the GPU with the most free memory, plus a warning. `N`: exactly N at once, spread over the GPUs starting with the one that has the most free memory (`1` means one at a time on that GPU). |
+| `min_free_vram_gib` | `10` | Free GPU memory (GiB) a GPU needs at startup to get a slot in auto mode. A 10 GB card has about 9.4 GiB free, so it gets a warning. |
+| `keep_recording_dat` | `true` | Keep `sorter_output/recording.dat` for Phy ([Outputs](#outputs-and-curation)) |
+| `params_file` | none | Sorting-params file, relative to the run config's folder |
 
-A run config from older versions may still contain a `slurm:` key. It is
-ignored with a notice, because SLURM is detected from `SLURM_JOB_ID`. Any
-other unknown key is an error.
+Run configs from older versions may contain a `slurm:` key. It is ignored
+with a notice, because SLURM is now detected automatically from
+`SLURM_JOB_ID`. Any other unknown key is an error.
 
 ### Sorting-params file
 
-Merge order: `sorting_params.default.yml`, then either `params_file` or
-`--params` (`--params` wins; the two are not stacked). Nested mappings
-merge key by key. The effective values go to the run log and to
-`preprocessing_report.json`.
+The pipeline starts from `sorting_params.default.yml` and merges one more
+file on top: `--params` if given, otherwise `params_file` from the run
+config (the two are never combined). Nested sections merge key by key, so
+your file only needs the keys you change. The values actually used are
+written to the run log and to `preprocessing_report.json`.
 
 | Section | Keys |
 |---|---|
-| `kilosort4` | Any key of SpikeInterface's `Kilosort4Sorter.default_params()`; unknown keys are rejected with the valid list. The pipeline sets `delete_recording_dat` (from `keep_recording_dat`) and `n_jobs` (1). Setting `cluster_downsampling` / `max_cluster_subset` is allowed and logged as a user override; the pipeline itself never lowers them. |
-| `preprocessing` | `phase_shift` (bool) · `bad_channels` (kwargs for `detect_bad_channels`: `method`, `seed`, …) · `bad_channel_filter` (`freq_min`, `freq_max`) · `min_good_channels` |
-| `spikeinterface` | `n_jobs` (parent-process I/O; `null` = min(8, CPUs)) · `chunk_duration` |
+| `kilosort4` | Any key from SpikeInterface's `Kilosort4Sorter.default_params()`; unknown keys are rejected with the list of valid ones. Two keys are managed by the pipeline: `delete_recording_dat` (set from `keep_recording_dat`) and `n_jobs` (always 1). You may set `cluster_downsampling` and `max_cluster_subset` yourself; this is logged as a user override. The pipeline itself never lowers them. |
+| `preprocessing` | `phase_shift` (true/false) · `bad_channels` (options for `detect_bad_channels`, e.g. `method`, `seed`) · `bad_channel_filter` (`freq_min`, `freq_max`) · `min_good_channels` (a shank with fewer good channels is skipped) |
+| `spikeinterface` | `n_jobs` (worker processes for reading data in the main process; `null` = the smaller of 8 and the CPU count) · `chunk_duration` |
 
-Default Kilosort4 values: `nblocks: 5`, `Th_universal: 9`, `Th_learned: 8`,
-`batch_size: 60000`, `do_CAR: true`. `nblocks` sets the number of
-non-rigid drift blocks per shank. On a ~720 µm, 96-channel NP2.0 shank, 5
-blocks are ~150 µm each, which gives fewer channels per drift estimate.
-If drift plots look noisy or drift is mostly rigid, try `nblocks: 1`.
+The Kilosort4 defaults are `nblocks: 5`, `Th_universal: 9`,
+`Th_learned: 8`, `batch_size: 60000` and `do_CAR: true`. `nblocks` is the
+number of blocks used for non-rigid drift correction along each shank. An
+NP2.0 shank is about 720 µm long with 96 channels, so 5 blocks of about
+150 µm each give every drift estimate fewer channels to work with. If the
+drift plots look noisy, or the drift is mostly rigid, try `nblocks: 1`.
 
-### `slurm/submit.sh`
+### `slurm/submit.sh` options
 
 ```
-slurm/submit.sh [--check] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PYTHON_ARGS]
+slurm/submit.sh [--check] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PIPELINE_OPTIONS]
 ```
 
-| Option | Effect |
+| Option | What it does |
 |---|---|
-| `CONFIG` | Run config (required; relative paths are resolved from your current directory) |
-| `--check` | Submit `slurm/check_environment.sbatch` instead (`DRY_RUN_FIRST=1` adds a dry run of the first task) |
-| `--time/-t`, `--mem`, `--gres`, `--cpus-per-task/-c`, `--partition/-p` | Passed to `sbatch`; they override the script's `#SBATCH` defaults (both `--flag value` and `--flag=value` work) |
-| `-- ARGS` | Passed to `01_run_kilosort4.py` in every task |
-| `LST_ENV=<path>` (env var) | Venv to activate (default `/ceph/python_envs/$USER/luminose-sorting-tools`) |
+| `CONFIG` | Run config (required). A relative path is resolved from your current folder. |
+| `--check` | Submit the environment check instead of the sorting array. With `DRY_RUN_FIRST=1` set, it also dry-runs the first session. |
+| `--time/-t`, `--mem`, `--gres`, `--cpus-per-task/-c`, `--partition/-p` | Passed on to `sbatch`, replacing the job script's defaults. Both `--flag value` and `--flag=value` work. |
+| `-- OPTIONS` | Passed to `01_run_kilosort4.py` in every job |
+| `LST_ENV=<path>` | Environment variable: the environment to activate (default `/ceph/python_envs/$USER/luminose-sorting-tools`) |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Finished; no shank failed (skipped shanks don't count as failures) |
+| `1` | Could not start: no CUDA, no sessions found, or not enough disk space with no terminal to ask |
+| `3` | At least one shank failed. Every other shank and session still ran to the end first. |

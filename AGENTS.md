@@ -45,6 +45,14 @@ outside the repo.
 ## Checks before handing over
 
 `pytest`, and for pipeline changes the manual checklist in
-docs/development.md. Keep README §10 in sync with the CLI and config keys.
-Do not put machine paths, user names, node names, animal IDs or lab paths
-in the tree.
+docs/development.md. Keep README "Reference" in sync with the CLI and config
+keys. Do not put machine paths, user names, node names, animal IDs or lab
+paths in the tree.
+
+## Writing user docs
+
+Follow the README layout and writing style in docs/development.md ("Keeping
+docs in sync"). In short: HPC section before workstation section, shared
+material in shared sections, plain language without dropping technical
+detail, no workflow habits the pipeline doesn't need, and link to sections
+by name, never by number.

@@ -772,11 +772,11 @@ def print_failure_guidance(all_results: list[dict], log: logging.Logger) -> None
                "  [cyan]slurm/submit.sh --gres gpu:<type>:1 <config> -- --session <name>[/cyan]")
     else:
         fix = ("Check [dim]nvidia-smi[/dim] for other processes holding VRAM and re-run, or run on a "
-               "larger GPU / the cluster (README §6b).")
+               "larger GPU / the cluster (README: Running on the HPC).")
     body = (f"[bold red]{len(failed)} shank(s) failed.[/bold red] Quality settings are never lowered "
             f"to make a shank fit.\n\n{lines}\n\n"
             + (f"[bold]Next step:[/bold] {fix}\n" if oom else "")
-            + "Details: per-session log and README §9 Troubleshooting.")
+            + "Details: per-session log and README: Troubleshooting.")
     console.print()
     console.print(Panel(body, title="[bold]Failed shanks[/bold]", border_style="red", padding=(0, 2)))
     for r in failed:

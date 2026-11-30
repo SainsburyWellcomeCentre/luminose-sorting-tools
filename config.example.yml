@@ -1,6 +1,6 @@
 # Run config: what to sort and where. Copy next to your data, e.g.
 #   cp config.example.yml /path/to/project/sorting_config.yml
-# and pass it with -f. Keys are documented in README §10.
+# and pass it with -f. Keys are documented in README: Reference.
 
 animals:
   - ANIMAL01

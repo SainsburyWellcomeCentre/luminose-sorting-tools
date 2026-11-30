@@ -6,7 +6,7 @@ Lightweight on purpose: no torch import, and spikeinterface is imported
 lazily only where Open Ephys metadata must be read. `--list-tasks` on a
 login node therefore stays fast.
 
-Two config files (see README §4 and §10):
+Two config files (README: Configuration, Reference):
 
 * **Run config** (user copy of `config.example.yml`): what to sort and where.
 * **Sorting params** (`sorting_params.default.yml`, optionally overridden by

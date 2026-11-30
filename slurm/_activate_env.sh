@@ -3,7 +3,7 @@
 # Override per command only, e.g.  LST_ENV=/other/path slurm/submit.sh ...
 : "${LST_ENV:=/ceph/python_envs/${USER}/luminose-sorting-tools}"
 if [[ ! -f "${LST_ENV}/bin/activate" ]]; then
-    echo "No virtual environment at ${LST_ENV} (README §3 Install; or pass LST_ENV=<path>)." >&2
+    echo "No virtual environment at ${LST_ENV} (README: Install on the HPC; or pass LST_ENV=<path>)." >&2
     exit 1
 fi
 # shellcheck disable=SC1091
