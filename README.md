@@ -121,6 +121,10 @@ On the cluster, each session becomes one job in a SLURM job array. Each job
 gets its own GPU and sorts all the shanks of its session. You submit from a
 login node with `slurm/submit.sh`.
 
+In the commands below, `<repo>` is the folder you cloned the repository
+into, for example `~/luminose-sorting-tools`. All commands work from any
+folder, such as your project folder.
+
 ### Install on the HPC
 
 You only need to do this once.
@@ -141,9 +145,8 @@ You only need to do this once.
 3. **Clone the repo and create the environment:**
 
    ```bash
-   git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git
-   cd luminose-sorting-tools
-   UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked
+   git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git <repo>
+   UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked --project <repo>
    source /ceph/python_envs/$USER/luminose-sorting-tools/bin/activate
    ```
 
@@ -155,65 +158,69 @@ Notes:
 - Jobs only need to activate the environment; they don't load the uv
   module.
 - The environment can live somewhere else. Use that path in step 3, then
-  give it to each submission: `LST_ENV=<path> slurm/submit.sh ...`.
-- SWC scientific computing can confirm whether `/ceph/python_envs` is the
-  right place for environments.
-- To update after a `git pull`, run the same `uv sync --locked` line again.
+  give it to each submission: `LST_ENV=<path> <repo>/slurm/submit.sh ...`.
+- To update after a `git -C <repo> pull`, run the same `uv sync` line again.
 
 ### Check the setup on the HPC
 
-The environment check runs on a GPU node. It checks package versions against
-`pyproject.toml`, every GPU's free memory, your config and params files,
-that the output folder is writable, which sessions are found, and the disk
-space. It then lists the sessions that would be submitted:
+The environment check looks at package versions against `pyproject.toml`,
+every GPU's free memory, your config and params files, whether the output
+folder is writable, which sessions are found, and the disk space. It has to
+run on a GPU node.
 
-```bash
-slurm/submit.sh --check /ceph/<lab>/<project>/sorting_config.yml
-cat slurm/logs/check_<jobid>.out
-```
-
-Put `DRY_RUN_FIRST=1` in front of the command to also do a dry run of the
-first session. A dry run finds bad channels without sorting; 2–15 % bad
-channels per shank is typical.
-
-To check interactively instead:
+**Interactively (try this first).** Ask for a GPU node and run the checks
+there:
 
 ```bash
 srun --partition=gpu --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=00:30:00 --pty bash
 source /ceph/python_envs/$USER/luminose-sorting-tools/bin/activate
-cd luminose-sorting-tools
-python 00_check_environment.py -f /ceph/<lab>/<project>/sorting_config.yml
-python 01_run_kilosort4.py -f /ceph/<lab>/<project>/sorting_config.yml --dry-run
+python <repo>/00_check_environment.py -f /ceph/<lab>/<project>/sorting_config.yml
+python <repo>/01_run_kilosort4.py -f /ceph/<lab>/<project>/sorting_config.yml --dry-run
 ```
+
+The dry run finds bad channels without sorting; 2–15 % bad channels per
+shank is typical.
+
+**As a batch job.** If no GPU node is free for an interactive session,
+submit the same check as a job. It runs when a GPU becomes available and
+also lists the sessions that would be submitted:
+
+```bash
+<repo>/slurm/submit.sh --check /ceph/<lab>/<project>/sorting_config.yml
+```
+
+The command prints the job ID and the path of its output file,
+`<repo>/slurm/logs/check_<jobid>.out`. Put `DRY_RUN_FIRST=1` in front of the
+command to also dry-run the first session.
 
 ### Submit
 
 ```bash
-cd luminose-sorting-tools
-slurm/submit.sh /ceph/<lab>/<project>/sorting_config.yml
+<repo>/slurm/submit.sh /ceph/<lab>/<project>/sorting_config.yml
 ```
 
-`submit.sh` does four things:
+You can run this from any folder; a relative config path is read from the
+folder you are in. `submit.sh` then does four things:
 
-1. Writes the list of sessions to `slurm/logs/<timestamp>_tasks.txt`, one
-   `<animal>/<session>` per line. Each line becomes one array job. Because
-   the list is fixed when you submit, sessions added later can't change
-   which job sorts which session.
+1. Writes the list of sessions to `<repo>/slurm/logs/<timestamp>_tasks.txt`,
+   one `<animal>/<session>` per line. Each line becomes one array job.
+   Because the list is fixed when you submit, sessions added later can't
+   change which job sorts which session.
 2. Prints the estimated disk space needed and the free space.
 3. Submits the array with `sbatch`.
 4. Prints the job ID and where the logs will go.
 
 **Resources.** By default each job gets the `gpu` partition, 1 GPU, 8 CPUs,
 64 GB of RAM and 24 hours. These defaults are at the top of
-`slurm/run_kilosort_array.sbatch`. To change them for one submission, pass
-the matching flags:
+`<repo>/slurm/run_kilosort_array.sbatch`. To change them for one
+submission, pass the matching flags:
 
 ```bash
-slurm/submit.sh --gres gpu:<type>:1 --time 48:00:00 --mem 128G <config>
+<repo>/slurm/submit.sh --gres gpu:<type>:1 --time 48:00:00 --mem 128G <config>
 ```
 
 **Pipeline options.** Anything after `--` goes to `01_run_kilosort4.py` in
-every job, for example `slurm/submit.sh <config> -- --overwrite`.
+every job, for example `<repo>/slurm/submit.sh <config> -- --overwrite`.
 
 **Parallel shanks.** With one GPU per job and `max_parallel: 0` (auto), the
 shanks of a session are sorted one after another. To sort them in parallel,
@@ -227,20 +234,23 @@ config if you like) and submit that.
 **Without submit.sh.** The job script needs an array and a task file:
 
 ```bash
-mkdir -p slurm/logs
-python 01_run_kilosort4.py -f <config> --list-tasks > slurm/logs/tasks.txt
-sbatch --array=0-$(( $(wc -l < slurm/logs/tasks.txt) - 1 )) \
-       --export=ALL,CONFIG_FILE=<absolute-config-path>,TASK_FILE=$PWD/slurm/logs/tasks.txt,REPO_DIR=$PWD \
-       --output=slurm/logs/ks4_%A_%a.out --error=slurm/logs/ks4_%A_%a.err \
-       slurm/run_kilosort_array.sbatch
+mkdir -p <repo>/slurm/logs
+python <repo>/01_run_kilosort4.py -f <config> --list-tasks > <repo>/slurm/logs/tasks.txt
+sbatch --array=0-$(( $(wc -l < <repo>/slurm/logs/tasks.txt) - 1 )) \
+       --export=ALL,CONFIG_FILE=<absolute-config-path>,TASK_FILE=<repo>/slurm/logs/tasks.txt,REPO_DIR=<repo> \
+       --output=<repo>/slurm/logs/ks4_%A_%a.out --error=<repo>/slurm/logs/ks4_%A_%a.err \
+       <repo>/slurm/run_kilosort_array.sbatch
 ```
+
+Use absolute paths for `<repo>` here, because the job reads them later on
+another node.
 
 ### Monitor on the HPC
 
 ```bash
 squeue -u $USER                                          # queued and running jobs
 sacct -j <jobid> --format=JobID,State,ExitCode,Elapsed,MaxRSS
-tail -f slurm/logs/ks4_<jobid>_<index>.out               # one job's output
+tail -f <repo>/slurm/logs/ks4_<jobid>_<index>.out        # one job's output
 ```
 
 A job that ends with exit code 3 had at least one shank fail; `sacct`
@@ -252,22 +262,24 @@ described under [Logs](#logs), and all exit codes under
 
 ## Running on a workstation
 
+In the commands below, `<repo>` is the folder you cloned the repository
+into. All commands work from any folder.
+
 ### Install on a workstation
 
 Install uv by following
 <https://docs.astral.sh/uv/getting-started/installation/>. Then:
 
 ```bash
-git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git
-cd luminose-sorting-tools
-UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
+git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git <repo>
+UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked --project <repo>
 source ~/python_envs/luminose-sorting-tools/bin/activate
 ```
 
 `UV_PROJECT_ENVIRONMENT` tells uv where to build the environment. Set it on
 the command line as shown rather than exporting it, so it doesn't apply to
-your other uv projects. Any location works. To update after a `git pull`,
-run the same `uv sync --locked` line again.
+your other uv projects. Any location works. To update after a
+`git -C <repo> pull`, run the same `uv sync` line again.
 
 `environment.yml` (conda) still works as a fallback for this release. It
 does not use the lock file.
@@ -275,9 +287,9 @@ does not use the lock file.
 ### Check the setup on a workstation
 
 ```bash
-python 00_check_environment.py -f /path/to/project/sorting_config.yml
-python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --list-tasks
-python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --dry-run
+python <repo>/00_check_environment.py -f /path/to/project/sorting_config.yml
+python <repo>/01_run_kilosort4.py -f /path/to/project/sorting_config.yml --list-tasks
+python <repo>/01_run_kilosort4.py -f /path/to/project/sorting_config.yml --dry-run
 ```
 
 - The environment check covers package versions, every GPU's free memory,
@@ -290,7 +302,7 @@ python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml --dry-run
 ### Run
 
 ```bash
-python 01_run_kilosort4.py -f /path/to/project/sorting_config.yml
+python <repo>/01_run_kilosort4.py -f /path/to/project/sorting_config.yml
 ```
 
 What to expect:
@@ -353,7 +365,7 @@ noise), `out` (outside the brain).
 |---|---|
 | Whole run | `<output_path of the first animal>/logs/run_kilosort4_<timestamp>_<job or pid>.log` |
 | One session | `<output>/<session>/<stream>/logs/sort_<timestamp>_<job or pid>.log` |
-| SLURM job output | `slurm/logs/ks4_<jobid>_<index>.out` and `.err` |
+| SLURM job output | `<repo>/slurm/logs/ks4_<jobid>_<index>.out` and `.err` |
 | Per-shank results, versions, parameters, GPU memory per attempt | `<output>/<session>/<stream>/preprocessing_report.json` |
 
 ### Curating with Phy
@@ -404,8 +416,8 @@ If the raw data has moved since sorting, pass
 | Message or symptom | Cause | Fix |
 |---|---|---|
 | `No virtual environment at …` | No environment at the default path | Install it ([Install on the HPC](#install-on-the-hpc)) or pass `LST_ENV=<path>` |
-| `Not an array job` or `TASK_FILE is not set` | The job script was given to `sbatch` directly | Use `slurm/submit.sh`, or the [raw sbatch form](#submit) |
-| Shank `FAILED` with `CUDA OOM at quality defaults` | The allocated GPU is too small for that shank | Re-submit on a bigger GPU: `slurm/submit.sh --gres gpu:<larger-type>:1 <config>`, with `sessions:` set to that session |
+| `Not an array job` or `TASK_FILE is not set` | The job script was given to `sbatch` directly | Use `<repo>/slurm/submit.sh`, or the [raw sbatch form](#submit) |
+| Shank `FAILED` with `CUDA OOM at quality defaults` | The allocated GPU is too small for that shank | Re-submit on a bigger GPU: `<repo>/slurm/submit.sh --gres gpu:<larger-type>:1 <config>`, with `sessions:` set to that session |
 | `CUDA not available` | Running on a node without a GPU | Run inside a GPU job (`srun` or `sbatch`) |
 
 ### On a workstation
@@ -491,12 +503,12 @@ drift plots look noisy, or the drift is mostly rigid, try `nblocks: 1`.
 ### `slurm/submit.sh` options
 
 ```
-slurm/submit.sh [--check] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PIPELINE_OPTIONS]
+<repo>/slurm/submit.sh [--check] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PIPELINE_OPTIONS]
 ```
 
 | Option | What it does |
 |---|---|
-| `CONFIG` | Run config (required). A relative path is resolved from your current folder. |
+| `CONFIG` | Run config (required). A relative path is read from your current folder; the script itself can be run from any folder. |
 | `--check` | Submit the environment check instead of the sorting array. With `DRY_RUN_FIRST=1` set, it also dry-runs the first session. |
 | `--time/-t`, `--mem`, `--gres`, `--cpus-per-task/-c`, `--partition/-p` | Passed on to `sbatch`, replacing the job script's defaults. Both `--flag value` and `--flag=value` work. |
 | `-- OPTIONS` | Passed to `01_run_kilosort4.py` in every job |

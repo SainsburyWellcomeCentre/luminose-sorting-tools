@@ -54,5 +54,6 @@ paths in the tree.
 Follow the README layout and writing style in docs/development.md ("Keeping
 docs in sync"). In short: HPC section before workstation section, shared
 material in shared sections, plain language without dropping technical
-detail, no workflow habits the pipeline doesn't need, and link to sections
+detail, no workflow habits the pipeline doesn't need, commands that work
+from any folder (`<repo>/...`, no `cd` into the repo), and link to sections
 by name, never by number.

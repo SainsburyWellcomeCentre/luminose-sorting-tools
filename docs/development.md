@@ -128,6 +128,12 @@ Run after changing pipeline code, with a run config outside the repo:
   where to keep the config, which editor to use). State the requirement and
   let users organise their own work.
 - Commands must be copy-pasteable, with `<placeholders>` for user values.
+- Commands must work from any folder: call scripts as `<repo>/...` and use
+  `uv sync --project <repo>`; never tell users to `cd` into the repo. Keep it
+  that way in code too (`submit.sh` resolves the repo from its own path and a
+  relative config from the caller's folder).
+- In the HPC section, offer the interactive `srun` check before the batch
+  `submit.sh --check`, which is the fallback when no GPU node is free.
 - When OOM, GPU-slot, lock or disk logic changes, update architecture.md
   and, if a rule changed, the invariants above.
 
