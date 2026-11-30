@@ -59,16 +59,6 @@ Around these steps, the pipeline also:
   be started again;
 - checks the disk space it needs before sorting.
 
-### Tools used
-
-| Tool | Version | Role | Links |
-|---|---|---|---|
-| SpikeInterface | 0.104.3 | Reads Open Ephys data, preprocessing, runs Kilosort4 | [docs][si-docs] · [GitHub][si-github] |
-| Kilosort | 4.1.7 | Spike sorting on the GPU | [docs][ks-docs] · [GitHub][ks-github] · [paper][ks-paper] |
-| Phy | latest | Manual curation | [docs][phy-docs] · [GitHub][phy-github] |
-| spikeinterface-gui | latest | Curation from a SortingAnalyzer | [GitHub][sigui-github] |
-| uv | any | Installs Python and the locked packages | [docs][uv-docs] |
-
 ### Other sorters
 
 This pipeline runs **Kilosort4 only**. Its GPU scheduling, out-of-memory
@@ -626,19 +616,14 @@ Rules the pipeline enforces:
 [np2]: https://www.neuropixels.org/probe2-0
 [oe-binary]: https://open-ephys.github.io/gui-docs/User-Manual/Data-formats/Binary-format.html
 [si-docs]: https://spikeinterface.readthedocs.io/en/stable/
-[si-github]: https://github.com/SpikeInterface/spikeinterface
 [si-sorters]: https://spikeinterface.readthedocs.io/en/stable/modules/sorters.html#supported-spike-sorters
 [si-run-sorter]: https://spikeinterface.readthedocs.io/en/stable/api.html#spikeinterface.sorters.run_sorter
 [si-phase-shift]: https://spikeinterface.readthedocs.io/en/stable/api.html#spikeinterface.preprocessing.phase_shift
 [si-bad-ch]: https://spikeinterface.readthedocs.io/en/stable/api.html#spikeinterface.preprocessing.detect_bad_channels
 [si-analyzer]: https://spikeinterface.readthedocs.io/en/stable/modules/core.html#sortinganalyzer
 [ks-docs]: https://kilosort.readthedocs.io/en/latest/
-[ks-github]: https://github.com/MouseLand/Kilosort
-[ks-paper]: https://www.nature.com/articles/s41592-024-02232-7
 [phy-docs]: https://phy.readthedocs.io/en/latest/
-[phy-github]: https://github.com/cortex-lab/phy
 [sigui-github]: https://github.com/SpikeInterface/spikeinterface-gui
 [ibl-repro]: https://www.internationalbrainlab.com/repro-ephys
-[uv-docs]: https://docs.astral.sh/uv/
 [uv-install]: https://docs.astral.sh/uv/getting-started/installation/
 [slurm-sbatch]: https://slurm.schedmd.com/sbatch.html
