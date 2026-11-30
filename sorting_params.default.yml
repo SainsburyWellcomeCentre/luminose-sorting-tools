@@ -1,7 +1,8 @@
 # Default sorting parameters: the single source of truth the pipeline loads.
 # Do not edit for one-off changes. Copy only the keys you want to change into
 # your own file and point to it with `params_file:` in the run config or
-# `--params PATH`; it is deep-merged over this file. See README: Reference.
+# `--params PATH`; it is deep-merged over this file. Every key is explained in
+# docs/kilosort4-parameters.md and docs/spikeinterface-parameters.md.
 
 kilosort4:
   # Any key from SpikeInterface's Kilosort4Sorter.default_params() is

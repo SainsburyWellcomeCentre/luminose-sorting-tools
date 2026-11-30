@@ -46,7 +46,7 @@ outside the repo.
 
 `pytest`, and for pipeline changes the manual checklist in
 docs/development.md. Keep README "Reference" in sync with the CLI and config
-keys. Do not put machine paths, user names, node names, animal IDs or lab
+keys, and the docs/*-parameters.md files in sync with the params keys. Do not put machine paths, user names, node names, animal IDs or lab
 paths in the tree.
 
 ## Writing user docs

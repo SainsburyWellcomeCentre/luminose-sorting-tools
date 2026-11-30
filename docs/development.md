@@ -103,8 +103,10 @@ Run after changing pipeline code, with a run config outside the repo:
 
 ## Keeping docs in sync
 
-- `README.md` (users), `docs/architecture.md` (how it works), this file
-  (rules), `AGENTS.md` (orientation). State each fact in one place and link
+- `README.md` (users), `docs/kilosort4-parameters.md` and
+  `docs/spikeinterface-parameters.md` (every params-file key),
+  `docs/architecture.md` (how it works), this file (rules), `AGENTS.md`
+  (orientation). State each fact in one place and link
   to it from the others.
 - README layout, in this order: How it works · Requirements · Configuration
   (shared by both environments) · Running on the HPC (SLURM) · Running on a
@@ -116,6 +118,9 @@ Run after changing pipeline code, with a run config outside the repo:
   docs, code comments and messages.
 - When a CLI flag, config key, params section, exit code or `submit.sh`
   option changes, update README "Reference" and the `--help` text together.
+- When `sorting_params.default.yml`, a pinned SpikeInterface or Kilosort
+  version, or the accepted params keys change, update the two parameter
+  docs (defaults and the "Here" column).
 
 ### Writing style for user docs
 
@@ -127,6 +132,11 @@ Run after changing pipeline code, with a run config outside the repo:
 - Don't prescribe workflow habits the pipeline doesn't need (e.g. tmux,
   where to keep the config, which editor to use). State the requirement and
   let users organise their own work.
+- Formatting: hard-wrap prose at about 76 columns, keep table cells short
+  (move long explanations into a bullet list under the table), and put
+  external links as reference-style definitions at the bottom of the file,
+  so the raw Markdown reads cleanly in a terminal. Avoid raw HTML and
+  GitHub-only syntax such as `> [!NOTE]`.
 - Commands must be copy-pasteable, with `<placeholders>` for user values.
 - Commands must work from any folder: call scripts as `<repo>/...` and use
   `uv sync --project <repo>`; never tell users to `cd` into the repo. Keep it
