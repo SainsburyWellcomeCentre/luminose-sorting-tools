@@ -24,6 +24,8 @@ a workstation with an NVIDIA GPU, from the same config file.
   `kilosort4:` key, explained
 - [SpikeInterface parameters](docs/spikeinterface-parameters.md): every
   `preprocessing:` and `spikeinterface:` key, explained
+- [Benchmarks](docs/benchmarks.md): measured speed and GPU memory, and
+  what they mean for settings
 - [Architecture](docs/architecture.md) and
   [development](docs/development.md): for people changing the code
 
@@ -51,13 +53,42 @@ probe in it (a "stream") goes through three steps:
 
 Around these steps, the pipeline also:
 
-- sorts shanks in parallel when there is enough GPU memory;
+- sorts the shanks of a session in parallel, one per GPU slot
+  ([how work is scheduled](#how-work-is-scheduled));
 - retries a sort that ran out of GPU memory later, with the same settings.
   It never lowers Kilosort4's quality settings to make a sort fit
   ([details](docs/architecture.md#oom-retries));
 - skips shanks that are already sorted, so an interrupted run can simply
   be started again;
 - checks the disk space it needs before sorting.
+
+### How work is scheduled
+
+The pipeline sorts one session after another and runs the shanks of a
+session in parallel, one per GPU slot. In detail:
+
+- **Sessions and animals run in order.** One run works through its
+  sessions animal by animal. The next session starts only when every shank
+  of the current one has finished.
+- **GPU slots are fixed at start-up** from each GPU's free memory
+  ([`max_parallel`](#run-config-keys)). In auto mode each GPU with at
+  least `min_free_vram_gib` free gets one slot, so a single GPU sorts one
+  shank at a time, however large it is.
+- **Several shanks on one large GPU:** set `max_parallel` (or
+  `--max-parallel`) to about free GPU memory ÷ 8 GiB, up to 4. A shank
+  peaked at 3–4 GiB, and 4 at once sorted a session 2.35× faster than one
+  at a time, with no loss of quality ([Benchmarks](docs/benchmarks.md)).
+- **No waiting for a busy GPU.** If another program takes GPU memory
+  during a run, a sort can run out of memory. It is then retried with the
+  same settings when that can help
+  ([details](docs/architecture.md#oom-retries)).
+- **On the HPC, SLURM does the queueing.** Each session is one array job
+  with its own GPU, and jobs wait in the SLURM queue until a GPU is free
+  ([Running on the HPC](#running-on-the-hpc-slurm)).
+- **Several runs on one workstation** split the work by session: a run
+  skips any session another run is sorting (the session lock). For
+  example, start two runs with different `CUDA_VISIBLE_DEVICES` to use two
+  GPUs on different sessions.
 
 ### Other sorters
 
@@ -76,13 +107,18 @@ what Kilosort4 sorted: phase-shifted, with bad channels removed. Pass it to
 | | |
 |---|---|
 | Data | Open Ephys Binary: `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/Neuropix-*/` |
-| GPU | NVIDIA, with about 10 GiB free for each shank sorted at the same time ([`min_free_vram_gib`](#run-config-keys)) |
+| GPU | NVIDIA, with about 8 GiB free for each shank sorted at the same time ([`min_free_vram_gib`](#run-config-keys)) |
 | Driver | Supports CUDA 12.8 (R570 or newer) |
 | Disk | About the raw size of each session, with `keep_recording_dat: true` ([Outputs](#outputs-and-curation)) |
 | Software | Linux and [uv][uv-install]. uv installs Python 3.11 and every package. |
 
 Each sort runs on a single GPU. Extra GPUs let more shanks run at once, but
 they do not give one shank more memory.
+
+A shank peaked at 3–4 GiB of GPU memory on a 3.65 h recording
+([Benchmarks](docs/benchmarks.md)); 8 GiB leaves headroom for longer
+sessions. GPUs with 6–8 GB also work: they sort one shank at a time and
+print a warning at start-up.
 
 ## Configuration
 
@@ -237,7 +273,11 @@ every job, for example `<repo>/slurm/submit.sh <config> -- --overwrite`.
 
 **Parallel shanks.** With one GPU per job and `max_parallel: 0` (auto),
 shanks run one after another. To run them in parallel, request a GPU with
-enough memory and add `-- --max-parallel N`.
+enough memory and add `-- --max-parallel N`. Allow about 8 GiB per shank:
+for example `N=2` on a 24 GB GPU, or `N=4` on a GPU with 40 GB or more
+([Benchmarks](docs/benchmarks.md)). The default `--mem 64G` and
+`--cpus-per-task 8` are enough for 4 at once (about 8 GiB RAM and 2 cores
+per shank).
 
 **Re-running one session.** `-- --session <name>` would still submit one
 job per session in the config. Instead, set `sessions:` to that one
@@ -368,6 +408,12 @@ channels ÷ all channels, per shank.
 **Bad-channel labels** in `bad_channels.json`: `dead` (flat or
 disconnected), `noise` (very high noise), `out` (outside the brain).
 
+**Re-sorting gives different units.** Kilosort4 on a GPU does not produce
+identical results when run twice with the same settings. In the
+[benchmarks](docs/benchmarks.md#quality), one shank gave 47–54 "good"
+units over four runs, with most units matching closely. Curate the outputs
+you have rather than expecting `--overwrite` to reproduce them.
+
 ### Logs
 
 | Log | Location |
@@ -479,7 +525,9 @@ Each entry gives the message or symptom, then its cause and the fix.
 
   No GPU has the configured free memory. Free GPU memory, or continue
   knowing shanks may run out of memory. Lower `min_free_vram_gib` only if
-  you know the recording fits.
+  you know the recording fits; a shank peaked at 3–4 GiB in the
+  [benchmarks](docs/benchmarks.md#gpu-memory). On a 6–8 GB GPU this
+  warning is expected: it sorts one shank at a time.
 
 - **`SKIP <session>: locked by host … PID …`**
 
@@ -550,7 +598,7 @@ Each entry gives the message or symptom, then its cause and the fix.
 | `output_path` | required | Where results go; `{animal}` is replaced by each ID |
 | `sessions` | `[]` | `YYYY-MM-DD` dates and/or exact folder names; a session matching any entry is sorted. Empty means all. |
 | `max_parallel` | `0` | How many shanks to sort at once (see below) |
-| `min_free_vram_gib` | `10` | Free GPU memory (GiB) a GPU needs at startup to get a slot in auto mode |
+| `min_free_vram_gib` | `8` | Free GPU memory (GiB) a GPU needs at startup to get a slot in auto mode |
 | `keep_recording_dat` | `true` | Keep `sorter_output/recording.dat` for Phy ([Outputs](#outputs-and-curation)) |
 | `params_file` | none | Sorting-params file, relative to the run config's folder |
 
@@ -563,8 +611,9 @@ Details:
   the GPU with the most free memory, plus a warning.
 - **`max_parallel: N`:** exactly N at once, spread over the GPUs starting
   with the one with the most free memory. `1` means one at a time.
-- **`min_free_vram_gib` on a 10 GB card:** it has about 9.4 GiB free, so
-  it gets a warning at the default.
+- **`min_free_vram_gib` on an 8 GB card:** it has about 7.4 GiB free, so
+  it gets a warning at the default and sorts one shank at a time. That
+  is fine for recordings like the one in [Benchmarks](docs/benchmarks.md).
 - **Old `slurm:` key:** ignored with a notice, because SLURM is detected
   from `SLURM_JOB_ID`. Any other unknown key is an error.
 

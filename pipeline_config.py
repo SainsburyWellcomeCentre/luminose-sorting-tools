@@ -82,7 +82,7 @@ class PipelineConfig:
     raw_data_path:      str
     output_path:        str
     max_parallel:       int = 0
-    min_free_vram_gib:  float = 10.0
+    min_free_vram_gib:  float = 8.0
     keep_recording_dat: bool = True
     params_file:        Path | None = None
     sessions:           list[str] = field(default_factory=list)
@@ -170,7 +170,7 @@ def load_config(path_str: str | os.PathLike) -> PipelineConfig:
         raw_data_path      = str(raw["raw_data_path"]),
         output_path        = str(raw["output_path"]),
         max_parallel       = int(raw.get("max_parallel", 0) or 0),
-        min_free_vram_gib  = float(raw.get("min_free_vram_gib", 10.0)),
+        min_free_vram_gib  = float(raw.get("min_free_vram_gib", 8.0)),
         keep_recording_dat = bool(raw.get("keep_recording_dat", True)),
         params_file        = params_file,
         sessions           = _coerce_sessions(raw.get("sessions"), path),

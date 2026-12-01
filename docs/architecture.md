@@ -69,6 +69,11 @@ A sort runs on exactly one GPU, and VRAM is not pooled across GPUs.
 `GpuSlotPool` is a condition-variable queue of GPU indices. Shank threads
 acquire a slot, sort, and release it.
 
+Slots are chosen once at startup and sessions run one after another, so
+shanks only run in parallel within a session. The slot is held for the
+whole child, including the CPU-only `recording.dat` write (about a quarter
+of a lone sort). Measured memory and scaling: [benchmarks.md](benchmarks.md).
+
 ## Subprocess isolation
 
 `_run_sorter_isolated` pickles the lazy recording and starts a `spawn`

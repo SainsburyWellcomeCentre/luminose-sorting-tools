@@ -2,7 +2,8 @@
 
 Orientation for coding agents. Users: [README.md](README.md). How it works:
 [docs/architecture.md](docs/architecture.md). Rules, dependencies, tests:
-[docs/development.md](docs/development.md).
+[docs/development.md](docs/development.md). Measured speed and memory:
+[docs/benchmarks.md](docs/benchmarks.md).
 
 **Git:** the maintainer manages git. Never commit, push or rename remotes,
 and never add agent attribution or co-author lines. When work is done, hand
@@ -37,10 +38,26 @@ outside the repo.
    Layer 1 only if the GPU was shared, Layer 2 only if free VRAM was below
    the startup baseline.
 3. One Kilosort4 sort per `spawn` subprocess, pinned with `CUDA_VISIBLE_DEVICES`.
-4. Auto GPU slots come from per-GPU free VRAM ≥ `min_free_vram_gib`.
+4. Auto GPU slots come from per-GPU free VRAM ≥ `min_free_vram_gib`
+   (default 8 GiB, about twice the measured 3–4 GiB peak per shank).
 5. Atomic, host-aware session lock per `<session>/<stream>/`.
 6. Headless env vars are set at import and in `slurm/_activate_env.sh`.
 7. Exit 3 if any shank failed, after all sessions ran.
+
+## Performance facts (details: docs/benchmarks.md)
+
+- One shank peaks at 3–4 GiB GPU memory and up to 7 GiB RAM, whether or
+  not it shares the GPU.
+- A lone Kilosort4 sort uses only about a quarter of a large GPU (it is
+  largely single-threaded Python). 4 sorts on one GPU sorted a session
+  2.35× faster than one at a time; more than 4 is unmeasured.
+- Sharing a GPU does not change results beyond Kilosort4's own run-to-run
+  variation, which is real: re-sorting gives a different unit set.
+- Writing `recording.dat` takes about a quarter of a lone sort and is
+  CPU-bound with one worker; thread workers give byte-identical output.
+- Base defaults on these measurements. When you change scheduling or the
+  write, or bump Kilosort4/SpikeInterface, re-measure and update
+  benchmarks.md.
 
 ## Checks before handing over
 

@@ -22,7 +22,7 @@ def test_session_matches(name, filters, expected):
 def test_minimal_config_defaults(write):
     cfg = pc.load_config(write("c.yml", BASE))
     assert cfg.animals == ["A1"]
-    assert cfg.max_parallel == 0 and cfg.min_free_vram_gib == 10.0
+    assert cfg.max_parallel == 0 and cfg.min_free_vram_gib == 8.0
     assert cfg.keep_recording_dat is True and cfg.params_file is None
     assert str(cfg.raw_for("A1")) == "/raw/A1" and not cfg.path_is_shared
 

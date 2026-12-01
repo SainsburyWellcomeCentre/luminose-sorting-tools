@@ -23,7 +23,8 @@ sessions: []
 max_parallel: 0
 
 # Free VRAM (GiB) a GPU needs at startup to get a slot in auto mode.
-min_free_vram_gib: 10
+# A shank peaked at 3–4 GiB in docs/benchmarks.md; 8 leaves headroom.
+min_free_vram_gib: 8
 
 # Keep sorter_output/recording.dat (the preprocessed binary Phy reads).
 # Needs ≈ raw size × good/total channels of disk per shank.

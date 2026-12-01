@@ -19,7 +19,8 @@ Change these only when asked to explicitly. Mechanisms:
    `CUDA_VISIBLE_DEVICES`. `_SPAWN_LOCK` protects the env-var change. Never
    run Kilosort4 in the parent process.
 4. **GPU slots come from per-GPU free VRAM** (`min_free_vram_gib`, default
-   10), not from total VRAM. `max_parallel > 0` is a user override; `1`
+   8, about twice the measured peak per shank in
+   [benchmarks.md](benchmarks.md)), not from total VRAM. `max_parallel > 0` is a user override; `1`
    uses the GPU with most free VRAM.
 5. **Session lock** per `<session>/<stream>/`: created atomically, and
    removed automatically only when it is from the same host and its PID is
@@ -105,8 +106,8 @@ Run after changing pipeline code, with a run config outside the repo:
 
 - `README.md` (users), `docs/kilosort4-parameters.md` and
   `docs/spikeinterface-parameters.md` (every params-file key),
-  `docs/architecture.md` (how it works), this file (rules), `AGENTS.md`
-  (orientation). State each fact in one place and link
+  `docs/architecture.md` (how it works), `docs/benchmarks.md` (measured
+  speed and memory), this file (rules), `AGENTS.md` (orientation). State each fact in one place and link
   to it from the others.
 - README layout, in this order: How it works · Requirements · Configuration
   (shared by both environments) · Running on the HPC (SLURM) · Running on a
@@ -146,6 +147,15 @@ Run after changing pipeline code, with a run config outside the repo:
   `submit.sh --check`, which is the fallback when no GPU node is free.
 - When OOM, GPU-slot, lock or disk logic changes, update architecture.md
   and, if a rule changed, the invariants above.
+- Base memory and parallelism defaults on measurements in
+  `docs/benchmarks.md`, not on guesses. When scheduling, the `recording.dat`
+  write, or the Kilosort4/SpikeInterface versions change, re-measure (steps
+  in benchmarks.md: "Re-measuring") and update it, together with any
+  README numbers that quote it (Requirements, How work is scheduled,
+  Parallel shanks, Run-config keys).
+- Parallelism must never change sorting results beyond Kilosort4's own
+  run-to-run variation. Check with the agreement comparison in
+  benchmarks.md ("Quality") when the scheduler changes.
 
 ## Design history
 
@@ -159,5 +169,7 @@ Run after changing pipeline code, with a run config outside the repo:
   VRAM across GPUs says nothing about whether one sort fits on one GPU.
 - **Futile retries skipped.** Layer 1 and Layer 2 run only when the failed
   attempt had less VRAM available than the retry would have.
+- **`min_free_vram_gib` default 10 → 8.** Measured peaks were 2.7–4.1 GiB
+  per shank ([benchmarks.md](benchmarks.md)); 10 was a guess.
 - **`slurm:` config key removed.** SLURM is detected from `SLURM_JOB_ID`.
 - **conda/mamba replaced by uv** with a committed lock file.
