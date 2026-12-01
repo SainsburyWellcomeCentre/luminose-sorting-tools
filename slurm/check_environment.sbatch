@@ -28,8 +28,9 @@ if [[ "${DRY_RUN_FIRST:-0}" == "1" ]]; then
     FIRST="$(python 01_run_kilosort4.py -f "${CONFIG_FILE}" --list-tasks | head -n 1)"
     if [[ -n "${FIRST}" ]]; then
         echo; echo "Dry run of ${FIRST}:"
+        REST="${FIRST#*/}"
         python 01_run_kilosort4.py -f "${CONFIG_FILE}" --dry-run \
-            --animal "${FIRST%%/*}" --session "${FIRST#*/}" || rc=$?
+            --animal "${FIRST%%/*}" --session "${REST%%/*}" --stream "${REST#*/}" || rc=$?
     fi
 fi
 exit "${rc}"

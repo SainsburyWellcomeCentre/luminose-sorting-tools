@@ -1,8 +1,9 @@
 # Plan: resource-aware scheduling
 
-Status: **not started** (written 2026-11-30, updated 2026-12-01 with
-benchmark results). Local working file, not tracked in git: delete it once
-the work is done.
+Status: **Phases 1, 2, 3 (except 3.4) and 5 implemented on 2026-12-01.**
+Open: 3.4 (measure the write on Ceph from a SLURM job; needs the cluster)
+and Phase 4 (deliberately not built; see development.md "Design history").
+Local working file, not tracked in git: delete it once 3.4 is measured.
 
 **Already done (2026-12-01, outside the phases below):**
 - `min_free_vram_gib` default 10 → 8 (code, `config.example.yml`, test,

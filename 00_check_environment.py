@@ -120,12 +120,22 @@ def check_gpus(cfg: PipelineConfig, failures: list[str]) -> None:
         devices.append({"index": i, "free_gib": free / GIB, "total_gib": total / GIB})
         label = f"GPU {i}: {name}"
         val = f"{free / GIB:.1f}/{total / GIB:.1f} GiB free"
-        if free / GIB >= cfg.min_free_vram_gib:
+        if free / GIB >= cfg.vram_per_sort_gib:
             s.ok(label, val)
+        elif free / GIB >= cfg.min_gpu_gib:
+            s.warn(label, f"{val} — below vram_per_sort_gib {cfg.vram_per_sort_gib:g}: one shank at a time")
         else:
-            s.warn(label, f"{val} — below min_free_vram_gib {cfg.min_free_vram_gib:g}")
-    slots, note, warning = pc.select_gpu_slots(devices, cfg.max_parallel, cfg.min_free_vram_gib)
-    (s.warn if warning else s.ok)("Shank slots", f"{len(slots)} — {note}")
+            s.warn(label, f"{val} — below min_gpu_gib {cfg.min_gpu_gib:g}: not used")
+    cpus, ram = pc.available_cpus(), pc.available_ram_gib()
+    s.ok("CPUs / RAM", f"{cpus} CPU(s), " + (f"{ram:.0f} GiB RAM available" if ram is not None else "RAM unknown"))
+    try:
+        plan = pc.plan_capacity(devices, cpus, ram, cfg)
+    except pc.CapacityError as exc:
+        s.fail("Shanks at a time", exc)
+    else:
+        (s.warn if plan.warnings else s.ok)("Shanks at a time", f"{plan.total} — {plan.note}")
+        for w in plan.warnings:
+            s.warn("", w)
 
     def _matmul():
         a = torch.randn(1000, 1000, device="cuda")

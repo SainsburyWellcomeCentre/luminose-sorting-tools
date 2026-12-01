@@ -1,6 +1,8 @@
 #!/bin/bash
-# One array task per line of $TASK_FILE ("<animal>/<session>"); each task
-# sorts every shank of that session on its allocated GPU(s).
+# One array task per line of $TASK_FILE ("<animal>/<session>/<stream>"); each
+# task sorts every shank of that probe stream on its allocated GPU(s), as
+# many at once as GPU memory, CPUs and --mem allow (README: How work is
+# scheduled). The defaults below fit 4 shanks at once on a GPU with ≥ 40 GB.
 # Submit with slurm/submit.sh, which writes the task file, sizes --array and
 # sets --output/--error. Resource flags given to submit.sh override these.
 #SBATCH --job-name=luminose-sorting-tools
@@ -30,13 +32,19 @@ if [[ -z "${PAIR}" ]]; then
     exit 2
 fi
 ANIMAL="${PAIR%%/*}"
-SESSION="${PAIR#*/}"
+REST="${PAIR#*/}"
+SESSION="${REST%%/*}"
+STREAM_ARGS=()
+if [[ "${REST}" == */* ]]; then
+    STREAM_ARGS=(--stream "${REST#*/}")
+fi
 
 echo "Job ${SLURM_JOB_NAME:-} ${SLURM_ARRAY_JOB_ID:-}_${SLURM_ARRAY_TASK_ID} on $(hostname) at $(date -Iseconds)"
-echo "Config ${CONFIG_FILE} · task ${ANIMAL}/${SESSION} · env ${LST_ENV}"
+echo "Config ${CONFIG_FILE} · task ${PAIR} · env ${LST_ENV}"
 nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv,noheader 2>/dev/null || true
 
 rc=0
-python 01_run_kilosort4.py -f "${CONFIG_FILE}" --animal "${ANIMAL}" --session "${SESSION}" "$@" || rc=$?
+python 01_run_kilosort4.py -f "${CONFIG_FILE}" --animal "${ANIMAL}" --session "${SESSION}" \
+    "${STREAM_ARGS[@]+"${STREAM_ARGS[@]}"}" "$@" || rc=$?
 echo "Finished at $(date -Iseconds) with exit code ${rc}"
 exit "${rc}"

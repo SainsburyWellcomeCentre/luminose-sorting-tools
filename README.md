@@ -4,7 +4,7 @@ Spike sorting for multi-shank [Neuropixels 2.0][np2] recordings made with
 [Open Ephys][oe-binary].
 
 [SpikeInterface][si-docs] prepares each recording and [Kilosort4][ks-docs]
-sorts it, one shank at a time. It runs on the SWC HPC cluster (SLURM) or on
+sorts it, each shank separately. It runs on the SWC HPC cluster (SLURM) or on
 a workstation with an NVIDIA GPU, from the same config file.
 
 **Contents**
@@ -53,7 +53,7 @@ probe in it (a "stream") goes through three steps:
 
 Around these steps, the pipeline also:
 
-- sorts the shanks of a session in parallel, one per GPU slot
+- sorts several shanks at once, as many as GPU memory, CPUs and RAM allow
   ([how work is scheduled](#how-work-is-scheduled));
 - retries a sort that ran out of GPU memory later, with the same settings.
   It never lowers Kilosort4's quality settings to make a sort fit
@@ -65,30 +65,59 @@ Around these steps, the pipeline also:
 ### How work is scheduled
 
 The pipeline sorts one session after another and runs the shanks of a
-session in parallel, one per GPU slot. In detail:
+session in parallel, as many at once as the GPUs, CPUs and RAM allow.
+Parallelism changes only when and where a shank is sorted, never how:
+Kilosort4's settings are the same whether a shank runs alone or with
+others. In detail:
 
 - **Sessions and animals run in order.** One run works through its
   sessions animal by animal. The next session starts only when every shank
   of the current one has finished.
-- **GPU slots are fixed at start-up** from each GPU's free memory
-  ([`max_parallel`](#run-config-keys)). In auto mode each GPU with at
-  least `min_free_vram_gib` free gets one slot, so a single GPU sorts one
-  shank at a time, however large it is.
-- **Several shanks on one large GPU:** set `max_parallel` (or
-  `--max-parallel`) to about free GPU memory ÷ 8 GiB, up to 4. A shank
-  peaked at 3–4 GiB, and 4 at once sorted a session 2.35× faster than one
-  at a time, with no loss of quality ([Benchmarks](docs/benchmarks.md)).
-- **No waiting for a busy GPU.** If another program takes GPU memory
-  during a run, a sort can run out of memory. It is then retried with the
-  same settings when that can help
+- **Each sort is budgeted 8 GiB of GPU memory**
+  ([`vram_per_sort_gib`](#run-config-keys)), about twice the 3–4 GiB a
+  shank peaked at in the [benchmarks](docs/benchmarks.md). At start-up each
+  GPU gets as many slots as its free memory allows, up to 4
+  (`max_sorts_per_gpu`, because more than 4 at once is unmeasured):
+
+  | Free GPU memory at start-up | Shanks at once on that GPU |
+  |---|---|
+  | under 5 GiB (`min_gpu_gib`) | 0: the GPU is not used |
+  | 5–17 GiB (e.g. 6, 8, 12, 16 GB cards) | 1 |
+  | 17–25 GiB (e.g. 24 GB cards) | 2 |
+  | 25–33 GiB | 3 |
+  | 33 GiB or more (e.g. 40, 48, 80 GB cards) | 4 |
+
+  A GPU keeps 1 GiB in reserve, so a slot needs free memory of 1 GiB plus
+  8 GiB per sort. Several GPUs each get their own slots. 4 at once sorted
+  a session 2.35× faster than one at a time, with no loss of quality.
+- **CPUs and RAM cap the total.** Each sort needs about 2 CPU cores and
+  8 GiB RAM (`ram_per_sort_gib`), and the main process about 2 GiB. On a
+  SLURM job these are the cores and memory the job was given. The start-up
+  panel shows how many shanks run at once and which limit applied.
+- **`recording.dat` is written before a GPU slot is taken.** Kilosort4
+  reads each shank from a binary file. The pipeline writes it with several
+  threads, while the GPU is busy with other shanks, and one shank is
+  written ahead of the running sorts. On the benchmark machine the write
+  took 5 min per shank instead of 14, with 4 written at once, and the GPU
+  no longer waits for it. The benchmark session took 1 h 19 min in auto
+  mode, against 3.5 h with the old one-slot-per-GPU scheduler.
+- **A free GPU is checked before use.** When none of the run's own sorts is
+  on a GPU and another program holds its memory, the next sort waits (up
+  to `gpu_wait_timeout_s`, 30 min) instead of starting into an
+  out-of-memory error.
+- **Out of memory is retried, never made smaller.** A sort that runs out
+  of memory while sharing a GPU is retried alone with the same settings
   ([details](docs/architecture.md#oom-retries)).
-- **On the HPC, SLURM does the queueing.** Each session is one array job
-  with its own GPU, and jobs wait in the SLURM queue until a GPU is free
-  ([Running on the HPC](#running-on-the-hpc-slurm)).
-- **Several runs on one workstation** split the work by session: a run
-  skips any session another run is sorting (the session lock). For
+- **On the HPC, SLURM does the queueing.** Each probe of each session is
+  one array job with its own GPU, and jobs wait in the SLURM queue until a
+  GPU is free ([Running on the HPC](#running-on-the-hpc-slurm)).
+- **Several runs on one workstation** split the work by session and probe:
+  a run skips any one another run is sorting (the session lock). For
   example, start two runs with different `CUDA_VISIBLE_DEVICES` to use two
   GPUs on different sessions.
+
+`max_parallel: N` (or `--max-parallel N`) replaces all of this with
+exactly N shanks at once.
 
 ### Other sorters
 
@@ -107,7 +136,7 @@ what Kilosort4 sorted: phase-shifted, with bad channels removed. Pass it to
 | | |
 |---|---|
 | Data | Open Ephys Binary: `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/Neuropix-*/` |
-| GPU | NVIDIA, with about 8 GiB free for each shank sorted at the same time ([`min_free_vram_gib`](#run-config-keys)) |
+| GPU | NVIDIA, with at least 5 GiB free; each 8 GiB more lets one more shank run at once ([`vram_per_sort_gib`](#run-config-keys)) |
 | Driver | Supports CUDA 12.8 (R570 or newer) |
 | Disk | About the raw size of each session, with `keep_recording_dat: true` ([Outputs](#outputs-and-curation)) |
 | Software | Linux and [uv][uv-install]. uv installs Python 3.11 and every package. |
@@ -116,9 +145,10 @@ Each sort runs on a single GPU. Extra GPUs let more shanks run at once, but
 they do not give one shank more memory.
 
 A shank peaked at 3–4 GiB of GPU memory on a 3.65 h recording
-([Benchmarks](docs/benchmarks.md)); 8 GiB leaves headroom for longer
-sessions. GPUs with 6–8 GB also work: they sort one shank at a time and
-print a warning at start-up.
+([Benchmarks](docs/benchmarks.md)); the 8 GiB budget leaves headroom for
+longer sessions. GPUs with 6–8 GB also work: they sort one shank at a time
+and print a note at start-up. A shank that does not fit fails with a clear
+message; the pipeline never lowers settings to make it fit.
 
 ## Configuration
 
@@ -173,8 +203,8 @@ and [SpikeInterface parameters](docs/spikeinterface-parameters.md).
 
 ## Running on the HPC (SLURM)
 
-Each session becomes one job in a SLURM job array. Each job gets its own
-GPU and sorts all shanks of its session. You submit from a login node with
+Each probe of each session becomes one job in a SLURM job array. Each job
+gets its own GPU and sorts all shanks of that probe. You submit from a login node with
 `slurm/submit.sh`.
 
 Below, `<repo>` is the folder you cloned the repository into, for example
@@ -235,14 +265,14 @@ The dry run finds bad channels without sorting. 2–15 % bad channels per
 shank is typical.
 
 **As a batch job,** if no GPU node is free right now. It runs when one
-becomes free and also lists the sessions that would be submitted:
+becomes free and also lists the tasks that would be submitted:
 
 ```bash
 <repo>/slurm/submit.sh --check /ceph/<lab>/<project>/sorting_config.yml
 ```
 
 Output goes to `<repo>/slurm/logs/check_<jobid>.out`. Put `DRY_RUN_FIRST=1`
-in front of the command to also dry-run the first session.
+in front of the command to also dry-run the first task.
 
 ### Submit
 
@@ -252,10 +282,11 @@ in front of the command to also dry-run the first session.
 
 A relative config path is read from your current folder. `submit.sh` then:
 
-1. writes the session list to `<repo>/slurm/logs/<timestamp>_tasks.txt`,
-   one `<animal>/<session>` per line, one line per array job. The list is
-   fixed at submission, so sessions added later can't shift which job
-   sorts which session;
+1. writes the task list to `<repo>/slurm/logs/<timestamp>_tasks.txt`,
+   one `<animal>/<session>/<stream>` per line (a stream is one probe, e.g.
+   `Neuropix-PXI-110.ProbeA`), one line per array job. The list is fixed
+   at submission, so sessions added later can't shift which job sorts
+   which probe;
 2. prints the estimated disk space needed and the free space;
 3. submits the array with `sbatch`;
 4. prints the job ID and where the logs will go.
@@ -271,16 +302,26 @@ A relative config path is read from your current folder. `submit.sh` then:
 **Pipeline options.** Anything after `--` goes to `01_run_kilosort4.py` in
 every job, for example `<repo>/slurm/submit.sh <config> -- --overwrite`.
 
-**Parallel shanks.** With one GPU per job and `max_parallel: 0` (auto),
-shanks run one after another. To run them in parallel, request a GPU with
-enough memory and add `-- --max-parallel N`. Allow about 8 GiB per shank:
-for example `N=2` on a 24 GB GPU, or `N=4` on a GPU with 40 GB or more
-([Benchmarks](docs/benchmarks.md)). The default `--mem 64G` and
+**Limiting how many jobs run at once.** `--max-concurrent K` lets at most
+K array jobs run at the same time (SLURM's `--array=...%K`), for example to
+leave GPUs for others: `<repo>/slurm/submit.sh --max-concurrent 4 <config>`.
+By default SLURM runs as many as it can.
+
+**Parallel shanks.** Each job sorts as many shanks of its probe at once as
+its GPU allows ([How work is scheduled](#how-work-is-scheduled)). Every GPU
+with 8 GB or more works for data like the
+[benchmark recording](docs/benchmarks.md); a GPU with 24 GB or more sorts 2
+shanks at once, and one with 40 GB or more sorts 4 at once. Request one
+with `--gres gpu:<type>:1`. The default `--mem 64G` and
 `--cpus-per-task 8` are enough for 4 at once (about 8 GiB RAM and 2 cores
-per shank).
+per shank); with fewer cores or less memory the job sorts fewer at once.
+
+**Time limit.** When a job hits its `--time` limit, SLURM stops it. The
+pipeline then stops its sorts and removes its session lock, so the job
+can simply be submitted again; finished shanks are skipped.
 
 **Re-running one session.** `-- --session <name>` would still submit one
-job per session in the config. Instead, set `sessions:` to that one
+job per probe in the config. Instead, set `sessions:` to that one
 session (in a copy of the config if you like) and submit that.
 
 **Without submit.sh.** The job script needs an array and a task file. Use
@@ -360,10 +401,16 @@ What to expect:
   `output_path`, the run stops before sorting and asks for another output
   folder (for this run only). It prints the config line to make that
   permanent. With no terminal attached, it exits instead.
+- **Shanks at once.** The start-up panel shows how many shanks each GPU
+  sorts at once and why ([How work is scheduled](#how-work-is-scheduled)).
 - **One run per session at a time.** While a session is sorting, its
   `<session>/<stream>/` folder holds a `.sort.lock` file, and other runs
   skip that session. To split GPUs between two runs, start each with a
   different `CUDA_VISIBLE_DEVICES`.
+- **Stopping.** Ctrl-C stops the sorts and removes the lock. Run the same
+  command again to continue; finished shanks are skipped.
+- **At the end** the run prints the largest GPU memory and RAM a sort
+  used, and whether `vram_per_sort_gib` covers twice that peak.
 - **Common options:** `--session NAME`, `--overwrite`, `--max-parallel N`,
   `--params PATH` ([all options](#01_run_kilosort4py-options)).
 
@@ -388,6 +435,7 @@ run ended.
     .sort.lock                           only while a run is sorting this session
     shank<N>/
       bad_channels.json                  bad channels only, e.g. {"CH12": "dead"}
+      kilosort4_staging/                 only while the shank waits for or runs its sort
       kilosort4/
         spikeinterface_recording.json    recipe to rebuild the sorted recording from the raw data
         sorter_output/                   Kilosort4 / Phy files
@@ -404,6 +452,10 @@ channels ÷ all channels, per shank.
   working after a move, as long as you move the whole folder.
 - With `keep_recording_dat: false` it is deleted after sorting. That saves
   disk space, but Phy can no longer show waveforms or traces.
+- It is first written to `shank<N>/kilosort4_staging/` and moved into
+  `sorter_output/` after a successful sort. A run that was killed can leave
+  that folder behind; the next run of that session removes it, or you can
+  delete it.
 
 **Bad-channel labels** in `bad_channels.json`: `dead` (flat or
 disconnected), `noise` (very high noise), `out` (outside the brain).
@@ -423,8 +475,10 @@ you have rather than expecting `--overwrite` to reproduce them.
 | SLURM job | `<repo>/slurm/logs/ks4_<jobid>_<index>.out` and `.err` |
 | Results and provenance | `<output>/<session>/<stream>/preprocessing_report.json` |
 
-The report holds per-shank results, package versions, the parameters used
-and GPU memory for each attempt.
+The report holds per-shank results, package versions, the parameters used,
+how many shanks ran at once, and for each attempt the GPU, its free memory
+at the start, the time to write `recording.dat` and to sort, and the peak
+GPU memory and RAM the sort used.
 
 ### Curating with Phy
 
@@ -495,6 +549,12 @@ Each entry gives the message or symptom, then its cause and the fix.
   session and re-submit on a bigger GPU:
   `<repo>/slurm/submit.sh --gres gpu:<larger-type>:1 <config>`.
 
+- **Fewer shanks at once than the GPU allows** (start-up note
+  `limited by CPU` or `limited by RAM`)
+
+  The job has too few cores or too little memory for more sorts. Request
+  more, e.g. `--cpus-per-task 8 --mem 64G` for 4 at once.
+
 - **`CUDA not available`**
 
   Running on a node without a GPU. Run inside a GPU job (`srun` or
@@ -521,22 +581,38 @@ Each entry gives the message or symptom, then its cause and the fix.
 
 ### Either
 
-- **`WARN … below min_free_vram_gib` at start**
+- **`No GPU has the 5 GiB free memory a sort needs`**
 
-  No GPU has the configured free memory. Free GPU memory, or continue
-  knowing shanks may run out of memory. Lower `min_free_vram_gib` only if
-  you know the recording fits; a shank peaked at 3–4 GiB in the
-  [benchmarks](docs/benchmarks.md#gpu-memory). On a 6–8 GB GPU this
-  warning is expected: it sorts one shank at a time.
+  Every GPU is too small or busy; the run stops before sorting. Check
+  `nvidia-smi` for other programs, or use a larger GPU.
+
+- **`WARN GPU <n> has … GiB free, below vram_per_sort_gib` at start**
+
+  Expected on a 6–8 GB GPU: it sorts one shank at a time. A shank peaked
+  at 3–4 GiB in the [benchmarks](docs/benchmarks.md#gpu-memory), so this
+  usually works. If a shank still runs out of memory, it fails; settings
+  are never lowered.
+
+- **`'min_free_vram_gib' is renamed to 'vram_per_sort_gib'`**
+
+  The old key name still works; rename it in your run config to silence
+  the notice. `--min-free-vram` likewise became `--vram-per-sort`.
+
+- **`Waiting for VRAM on GPU <n>`** in the log
+
+  Another program holds that GPU's memory. The sort waits up to
+  `gpu_wait_timeout_s` (30 min) and then starts anyway.
 
 - **`SKIP <session>: locked by host … PID …`**
 
   Another run is sorting that session, or a run on another machine stopped
   without cleaning up. Wait; if that process is gone, run the `rm '<lock>'`
-  command printed in the message. Stale locks from the same machine are
-  removed automatically.
+  command printed in the message. Locks are removed automatically when
+  their process on the same machine is gone, when their SLURM job has ended
+  (checked with `squeue`), or when they are from an earlier run of the same
+  requeued SLURM job.
 
-- **A session is missing from `--list-tasks`**
+- **A session or probe is missing from `--list-tasks`**
 
   Wrong path, `animals` or `sessions`; no `Record Node *` folder; or no
   Neuropixels stream. The reason is printed on stderr.
@@ -582,10 +658,11 @@ Each entry gives the message or symptom, then its cause and the fix.
 | `--overwrite` | Sort shanks again even if they already have results |
 | `--animal ID` | Only this animal (must be listed in `animals`) |
 | `--session NAME` | Only this exact session folder; replaces `sessions` |
+| `--stream NAME` | Only this probe, by stream folder name (e.g. `Neuropix-PXI-110.ProbeA`) |
 | `--max-parallel N` | Replaces `max_parallel` |
-| `--min-free-vram GIB` | Replaces `min_free_vram_gib` |
-| `--list-tasks` | Print one `<animal>/<session>` per line and exit (fast, no GPU) |
-| `--estimate-disk` | Print disk space needed per session and in total, plus free space, then exit |
+| `--vram-per-sort GIB` | Replaces `vram_per_sort_gib` (old name `--min-free-vram` still works) |
+| `--list-tasks` | Print one `<animal>/<session>/<stream>` per line and exit (fast, no GPU) |
+| `--estimate-disk` | Print disk space needed per probe and in total, plus free space, then exit |
 
 `00_check_environment.py` takes only `-f`.
 
@@ -597,8 +674,12 @@ Each entry gives the message or symptom, then its cause and the fix.
 | `raw_data_path` | required | Folder containing the session folders; `{animal}` is replaced by each ID (see below) |
 | `output_path` | required | Where results go; `{animal}` is replaced by each ID |
 | `sessions` | `[]` | `YYYY-MM-DD` dates and/or exact folder names; a session matching any entry is sorted. Empty means all. |
-| `max_parallel` | `0` | How many shanks to sort at once (see below) |
-| `min_free_vram_gib` | `8` | Free GPU memory (GiB) a GPU needs at startup to get a slot in auto mode |
+| `max_parallel` | `0` | How many shanks to sort at once; `0` = auto (see below) |
+| `vram_per_sort_gib` | `8` | GPU memory (GiB) budgeted per sort in auto mode |
+| `max_sorts_per_gpu` | `4` | Most sorts at once on one GPU in auto mode |
+| `min_gpu_gib` | `5` | Free GPU memory (GiB) below which a GPU is not used |
+| `ram_per_sort_gib` | `8` | RAM (GiB) budgeted per sort; caps sorts at once |
+| `gpu_wait_timeout_s` | `1800` | How long a sort waits for an idle GPU that another program is using |
 | `keep_recording_dat` | `true` | Keep `sorter_output/recording.dat` for Phy ([Outputs](#outputs-and-curation)) |
 | `params_file` | none | Sorting-params file, relative to the run config's folder |
 
@@ -606,14 +687,23 @@ Details:
 
 - **`raw_data_path` without `{animal}`:** each animal only gets the session
   folders whose names start with `<animal>_`.
-- **`max_parallel: 0` (auto):** one shank per GPU that has at least
-  `min_free_vram_gib` free. If none has that much, one shank at a time on
-  the GPU with the most free memory, plus a warning.
+- **`max_parallel: 0` (auto):** each GPU with at least `min_gpu_gib` free
+  gets (free − 1 GiB) ÷ `vram_per_sort_gib` slots, at least 1 and at most
+  `max_sorts_per_gpu`. The total is then capped at CPUs ÷ 2 and at
+  (RAM − 2 GiB) ÷ `ram_per_sort_gib`
+  ([table](#how-work-is-scheduled)). If no GPU qualifies, the run stops.
 - **`max_parallel: N`:** exactly N at once, spread over the GPUs starting
-  with the one with the most free memory. `1` means one at a time.
-- **`min_free_vram_gib` on an 8 GB card:** it has about 7.4 GiB free, so
-  it gets a warning at the default and sorts one shank at a time. That
-  is fine for recordings like the one in [Benchmarks](docs/benchmarks.md).
+  with the one with the most free memory. `1` means one at a time. Too
+  little RAM or GPU memory for N gives a warning, not a change.
+- **`vram_per_sort_gib`:** set from measurements, not guesses. The end of
+  each run prints the largest peak a sort used; keep the budget at about
+  twice that ([Benchmarks](docs/benchmarks.md)). Raise
+  `max_sorts_per_gpu` above 4 only after measuring.
+- **8 GB cards:** about 7.4 GiB free, so one shank at a time with a
+  start-up note. That is fine for recordings like the one in
+  [Benchmarks](docs/benchmarks.md).
+- **Old `min_free_vram_gib` key:** read as `vram_per_sort_gib`, with a
+  notice.
 - **Old `slurm:` key:** ignored with a notice, because SLURM is detected
   from `SLURM_JOB_ID`. Any other unknown key is an error.
 
@@ -642,13 +732,14 @@ Rules the pipeline enforces:
 ### `slurm/submit.sh` options
 
 ```
-<repo>/slurm/submit.sh [--check] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PIPELINE_OPTIONS]
+<repo>/slurm/submit.sh [--check] [--max-concurrent K] [--time T] [--mem M] [--gres G] [--cpus-per-task C] [--partition P] CONFIG [-- PIPELINE_OPTIONS]
 ```
 
 | Option | What it does |
 |---|---|
 | `CONFIG` | Run config (required); a relative path is read from your current folder |
-| `--check` | Submit the environment check instead of the sorting array; with `DRY_RUN_FIRST=1`, also dry-run the first session |
+| `--check` | Submit the environment check instead of the sorting array; with `DRY_RUN_FIRST=1`, also dry-run the first task |
+| `--max-concurrent K` | Run at most K array jobs at once (`--array=0-N%K`); default: no limit |
 | `--time/-t`, `--mem`, `--gres`, `--cpus-per-task/-c`, `--partition/-p` | Passed to `sbatch`, replacing the job script's defaults; `--flag value` and `--flag=value` both work |
 | `-- OPTIONS` | Passed to `01_run_kilosort4.py` in every job |
 | `LST_ENV=<path>` | Environment variable: the environment to activate (default `/ceph/python_envs/$USER/luminose-sorting-tools`) |
@@ -658,8 +749,9 @@ Rules the pipeline enforces:
 | Code | Meaning |
 |---|---|
 | `0` | Finished; no shank failed (skipped shanks don't count) |
-| `1` | Could not start: no CUDA, no sessions found, or not enough disk space with no terminal to ask |
+| `1` | Could not start: no CUDA, no GPU with `min_gpu_gib` free, no sessions found, or not enough disk space with no terminal to ask |
 | `3` | At least one shank failed; every other shank and session still ran to the end first |
+| `143` | Stopped by SIGTERM (SLURM time limit or `scancel`); `130` for Ctrl-C. Sorts were stopped and session locks removed |
 
 <!-- Links -->
 [np2]: https://www.neuropixels.org/probe2-0

@@ -104,12 +104,15 @@ reads the raw data and detects bad channels.
 
 | Key | Default | What it does |
 |---|---|---|
-| `n_jobs` | `null` | Worker processes for reading data. `null` means the smaller of 8 and the CPU count. |
+| `n_jobs` | `null` | Worker processes for reading data. `null` means the smaller of 8 and the CPUs this process may use (on SLURM, the job's cores). |
 | `chunk_duration` | `1s` | How much data each worker reads at a time, for example `1s` or `500ms`. Also used for writing `recording.dat`. |
 
-Writing `recording.dat` for Kilosort4 always uses one worker, whatever
-`n_jobs` says, because each extra worker would open its own CUDA context
-and use GPU memory.
+`n_jobs` does not apply to writing `recording.dat`. The pipeline writes
+that file in the main process, before the shank takes a GPU slot, with
+threads: the CPUs divided by the number of shanks being written or sorted
+at once. Threads give the same bytes as one worker
+([benchmarks](benchmarks.md#writing-recordingdat)), and the write opens no
+CUDA context.
 
 ## Further reading
 

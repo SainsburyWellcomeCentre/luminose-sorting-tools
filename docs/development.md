@@ -18,19 +18,31 @@ Change these only when asked to explicitly. Mechanisms:
 3. **One sort per spawned subprocess, pinned to one GPU** with
    `CUDA_VISIBLE_DEVICES`. `_SPAWN_LOCK` protects the env-var change. Never
    run Kilosort4 in the parent process.
-4. **GPU slots come from per-GPU free VRAM** (`min_free_vram_gib`, default
-   8, about twice the measured peak per shank in
-   [benchmarks.md](benchmarks.md)), not from total VRAM. `max_parallel > 0` is a user override; `1`
-   uses the GPU with most free VRAM.
+4. **The scheduler never changes Kilosort4 parameters.** Parallelism only
+   changes when and where a sort runs. Auto slots come from a per-sort GPU
+   memory budget (`vram_per_sort_gib`, default 8, about twice the measured
+   peak in [benchmarks.md](benchmarks.md)) applied to each GPU's free VRAM
+   at start-up, at most `max_sorts_per_gpu` (4, the measured range) per GPU,
+   then capped by CPUs ÷ 2 and RAM ÷ `ram_per_sort_gib`. Admission is by
+   budget, not by a live free-memory check (Kilosort4 peaks late). Base
+   these defaults on measurements, never on guesses. `max_parallel > 0` is
+   an exact user override; `1` uses the GPU with most free VRAM.
 5. **Session lock** per `<session>/<stream>/`: created atomically, and
-   removed automatically only when it is from the same host and its PID is
-   dead.
+   removed automatically only when its process on this host is dead, it is
+   from an earlier run of this same SLURM job, or `squeue` says its SLURM
+   job has ended. Any doubt keeps the lock. SIGTERM/SIGINT terminate the
+   sort children and still remove the lock.
 6. **Headless:** `QT_QPA_PLATFORM=offscreen`, `MPLBACKEND=Agg` and
    `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` are set with
    `setdefault` at import time and exported by `slurm/_activate_env.sh`.
    Without them Kilosort4's drift plots crash with a Qt/xcb error.
 7. **Exit 3** when any shank ends `failed`, but only after every session
    has run.
+8. **`recording.dat` is written outside the GPU slot,** in the main process
+   with thread workers, and must stay byte-identical to the wrapper's
+   one-worker write. Kilosort4 sorts the staged file; it is moved into
+   `sorter_output/` only after a successful sort, and
+   `spikeinterface_recording.json` must describe the raw-based recording.
 
 ## Conventions
 
@@ -80,11 +92,18 @@ source ~/python_envs/luminose-sorting-tools/bin/activate   # uv sync installs th
 pytest
 ```
 
-The tests need no GPU and no data. They cover the session filter, run-config
-loading, params merging and validation, the disk estimate, GPU slot
-selection, the session lock, `GpuActivity`, the `params.py` rewrite, and
-`slurm/submit.sh` argument handling (with `sbatch` and `python` stubbed).
-There is no CI.
+The tests need no GPU and no data. They cover the session and stream
+filters, run-config loading (including the renamed key), params merging
+and validation, the disk estimate, the capacity planner (slot table for
+6–80 GB GPUs, CPU/RAM caps, overrides), `GpuBudgetPool` (admission,
+blocking, idle-GPU wait, shutdown), the OOM retry rules and attempt
+fields, the session lock (including SLURM staleness with a stubbed
+`squeue`), SIGTERM handling (a real subprocess: sorts terminated, lock
+removed, exit 143), the staged `recording.dat` write (byte identity with
+the wrapper's write, move, provenance, cleanup; needs SpikeInterface),
+`GpuActivity`, the `params.py` rewrite, and `slurm/submit.sh` and
+`run_kilosort_array.sbatch` argument handling (with `sbatch` and `python`
+stubbed). There is no CI.
 
 ## Manual verification checklist
 
@@ -92,12 +111,16 @@ Run after changing pipeline code, with a run config outside the repo:
 
 1. `pytest`
 2. `python 00_check_environment.py -f <config>`
-3. `python 01_run_kilosort4.py -f <config> --list-tasks` (stdout: tasks only)
+3. `python 01_run_kilosort4.py -f <config> --list-tasks` (stdout: tasks
+   only, `<animal>/<session>/<stream>`)
 4. `python 01_run_kilosort4.py -f <config> --dry-run`: bad-channel counts,
-   disk line
-5. A full sort of one session. Check: `preprocessing_report.json` (attempts,
-   `runs[]`), `params.py` has `dat_path = 'recording.dat'`, a rerun skips
-   the session and leaves the report unchanged, exit code 0.
+   disk line, shanks at a time in the start-up panel
+5. A full sort of one session. Check: `preprocessing_report.json` (attempts
+   with `dat_write_s`, `sort_s`, `peak_vram_gib`; `runs[]` with
+   `scheduling`), `params.py` has `dat_path = 'recording.dat'`, no
+   `kilosort4_staging/` left, the end-of-run "Measured" line, a rerun skips
+   the session and leaves the report unchanged, exit code 0. When the
+   scheduler changed, compare with benchmarks.md ("Quality").
 6. `curation.load_shank(<shank dir>)` returns a recording and a sorting;
    `phylib.io.model.load_model(<params.py>)` loads.
 7. HPC: `slurm/submit.sh --check <config>`, then a one-session submission.
@@ -171,5 +194,19 @@ Run after changing pipeline code, with a run config outside the repo:
   attempt had less VRAM available than the retry would have.
 - **`min_free_vram_gib` default 10 → 8.** Measured peaks were 2.7–4.1 GiB
   per shank ([benchmarks.md](benchmarks.md)); 10 was a guess.
+- **One slot per GPU replaced by a per-sort memory budget**
+  (`min_free_vram_gib` → `vram_per_sort_gib`, old name still read with a
+  notice). Auto mode used one slot per GPU however large it was; a 72 GB
+  GPU sorted one shank at a time although 4 at once was 2.35× faster.
+- **`recording.dat` written before the GPU slot** with thread workers
+  instead of inside the sort child with one worker, which held the slot
+  idle for about a quarter of a lone sort.
+- **One SLURM task per probe stream** instead of per session, so the
+  per-stream lock and the task match and two probes no longer run in
+  series in one job.
+- **Global shank queue across sessions not built.** Bad-channel detection
+  takes ~30 s per session, so there is little to overlap; revisit only if
+  measurements show gains above 4 sorts per GPU or a costly idle tail
+  between sessions.
 - **`slurm:` config key removed.** SLURM is detected from `SLURM_JOB_ID`.
 - **conda/mamba replaced by uv** with a committed lock file.

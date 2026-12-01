@@ -49,9 +49,9 @@ instead.
 | Key | Here | Why |
 |---|---|---|
 | `delete_recording_dat` | from `keep_recording_dat` | Set it in the run config. Setting it here is an error. |
-| `n_jobs` | always `1` | Extra worker processes would each open a CUDA context and use GPU memory. Setting it here is an error. |
+| `n_jobs` | always `1` | The pipeline writes `recording.dat` itself before the sort, so Kilosort4's wrapper has nothing to parallelise; extra worker processes would each open a CUDA context. Setting it here is an error. |
 | `torch_device` | `cuda` | Every sort runs on the GPU slot the pipeline assigns. KS4 default: `auto`. |
-| `use_binary_file` | `true` | Writes `recording.dat` and sorts from it, so Phy can read the same file. |
+| `use_binary_file` | `true` | Sorts from `recording.dat`, so Phy can read the same file. The pipeline writes the file before the shank takes a GPU slot. With `false` no file is written and Kilosort4 reads the recording directly. |
 | `clear_cache` | `true` | Frees cached GPU memory between steps. Slightly slower, fewer out-of-memory failures. KS4 default: `false`. |
 | `nblocks` | `5` | See [Drift correction](#drift-correction). KS4 default: `1`. |
 

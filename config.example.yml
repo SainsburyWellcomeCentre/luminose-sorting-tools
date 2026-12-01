@@ -18,13 +18,20 @@ sessions: []
 #  - 2026-04-29
 #  - ANIMAL01_task_2026-04-30_12-23-43
 
-# Concurrent shank sorts. 0 = auto: one per GPU with ≥ min_free_vram_gib free.
-# N > 0 = exactly N slots (N = 1 uses the GPU with the most free VRAM).
+# Shanks sorted at once. 0 = auto: from each GPU's free memory, capped by
+# CPUs and RAM (README: How work is scheduled). N > 0 = exactly N
+# (N = 1 uses the GPU with the most free GPU memory).
 max_parallel: 0
 
-# Free VRAM (GiB) a GPU needs at startup to get a slot in auto mode.
-# A shank peaked at 3–4 GiB in docs/benchmarks.md; 8 leaves headroom.
-min_free_vram_gib: 8
+# GPU memory (GiB) budgeted per sort in auto mode. A shank peaked at 3–4 GiB
+# in docs/benchmarks.md; 8 is about twice that. Each run prints its peak.
+vram_per_sort_gib: 8
+
+# Optional auto-mode limits (defaults shown):
+# max_sorts_per_gpu: 4      # most sorts at once on one GPU (measured up to 4)
+# min_gpu_gib: 5            # a GPU with less free memory is not used
+# ram_per_sort_gib: 8       # RAM per sort (measured peak 7.5 GiB)
+# gpu_wait_timeout_s: 1800  # wait this long for an idle GPU another program uses
 
 # Keep sorter_output/recording.dat (the preprocessed binary Phy reads).
 # Needs ≈ raw size × good/total channels of disk per shank.

@@ -31,5 +31,5 @@ preprocessing:
   min_good_channels: 10      # skip a shank with fewer good channels
 
 spikeinterface:              # parent-process I/O (bad-channel detection, reads)
-  n_jobs: null               # null → min(8, CPU count)
+  n_jobs: null               # null → min(8, CPUs this process may use)
   chunk_duration: 1s

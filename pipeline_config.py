@@ -69,11 +69,23 @@ def session_matches(session_name: str, filters: list[str]) -> bool:
 
 RUN_CONFIG_KEYS = {
     "animals", "raw_data_path", "output_path", "sessions", "max_parallel",
-    "min_free_vram_gib", "keep_recording_dat", "params_file",
+    "vram_per_sort_gib", "max_sorts_per_gpu", "min_gpu_gib", "ram_per_sort_gib",
+    "gpu_wait_timeout_s", "keep_recording_dat", "params_file",
 }
 _REMOVED_KEYS = {
     "slurm": "'slurm' is ignored: SLURM is detected from SLURM_JOB_ID.",
 }
+# Old key → new key. The old name still works, with a notice.
+_RENAMED_KEYS = {
+    "min_free_vram_gib": "vram_per_sort_gib",
+}
+
+# Scheduling defaults, from the measurements in docs/benchmarks.md.
+DEFAULT_VRAM_PER_SORT_GIB = 8.0    # ≈ 2× the largest measured peak (4.1 GiB)
+DEFAULT_MAX_SORTS_PER_GPU = 4      # measured scaling holds to 4; beyond is unmeasured
+DEFAULT_MIN_GPU_GIB = 5.0          # a GPU with less free memory gets no slot
+DEFAULT_RAM_PER_SORT_GIB = 8.0     # measured peak 7.5 GiB per sort process
+DEFAULT_GPU_WAIT_TIMEOUT_S = 1800.0
 
 
 @dataclass
@@ -82,7 +94,11 @@ class PipelineConfig:
     raw_data_path:      str
     output_path:        str
     max_parallel:       int = 0
-    min_free_vram_gib:  float = 8.0
+    vram_per_sort_gib:  float = DEFAULT_VRAM_PER_SORT_GIB
+    max_sorts_per_gpu:  int = DEFAULT_MAX_SORTS_PER_GPU
+    min_gpu_gib:        float = DEFAULT_MIN_GPU_GIB
+    ram_per_sort_gib:   float = DEFAULT_RAM_PER_SORT_GIB
+    gpu_wait_timeout_s: float = DEFAULT_GPU_WAIT_TIMEOUT_S
     keep_recording_dat: bool = True
     params_file:        Path | None = None
     sessions:           list[str] = field(default_factory=list)
@@ -143,6 +159,12 @@ def load_config(path_str: str | os.PathLike) -> PipelineConfig:
         if key in raw:
             warn(f"{path.name}: {notice}")
             raw.pop(key)
+    for old, new in _RENAMED_KEYS.items():
+        if old in raw:
+            if new in raw:
+                raise SystemExit(f"{path}: set '{new}' only; '{old}' is its old name")
+            warn(f"{path.name}: '{old}' is renamed to '{new}'; please rename it in your config.")
+            raw[new] = raw.pop(old)
     unknown = sorted(set(raw) - RUN_CONFIG_KEYS)
     if unknown:
         raise SystemExit(
@@ -165,12 +187,26 @@ def load_config(path_str: str | os.PathLike) -> PipelineConfig:
         if not params_file.is_absolute():
             params_file = (path.parent / params_file).resolve()
 
+    def _num(key: str, default, cast, minimum):
+        val = raw.get(key, default)
+        try:
+            val = cast(default if val is None else val)
+        except (TypeError, ValueError):
+            raise SystemExit(f"{path}: '{key}' must be a number, got {raw.get(key)!r}")
+        if val < minimum:
+            raise SystemExit(f"{path}: '{key}' must be ≥ {minimum}, got {val}")
+        return val
+
     return PipelineConfig(
         animals            = list(animals),
         raw_data_path      = str(raw["raw_data_path"]),
         output_path        = str(raw["output_path"]),
-        max_parallel       = int(raw.get("max_parallel", 0) or 0),
-        min_free_vram_gib  = float(raw.get("min_free_vram_gib", 8.0)),
+        max_parallel       = _num("max_parallel", 0, int, 0),
+        vram_per_sort_gib  = _num("vram_per_sort_gib", DEFAULT_VRAM_PER_SORT_GIB, float, 0.5),
+        max_sorts_per_gpu  = _num("max_sorts_per_gpu", DEFAULT_MAX_SORTS_PER_GPU, int, 1),
+        min_gpu_gib        = _num("min_gpu_gib", DEFAULT_MIN_GPU_GIB, float, 0),
+        ram_per_sort_gib   = _num("ram_per_sort_gib", DEFAULT_RAM_PER_SORT_GIB, float, 0.5),
+        gpu_wait_timeout_s = _num("gpu_wait_timeout_s", DEFAULT_GPU_WAIT_TIMEOUT_S, float, 0),
         keep_recording_dat = bool(raw.get("keep_recording_dat", True)),
         params_file        = params_file,
         sessions           = _coerce_sessions(raw.get("sessions"), path),
@@ -343,45 +379,194 @@ def short_session(session_name: str, animal: str) -> str:
     return session_name[len(prefix):] if session_name.startswith(prefix) else session_name
 
 
-# ── GPU slot selection (decision 2) ────────────────────────────────────────────
+def stream_matches(job: dict, name: str | None) -> bool:
+    """`--stream NAME` filter: NAME is the stream folder (e.g.
+    `Neuropix-PXI-100.ProbeA`, as in the output path) or the full stream name."""
+    return not name or name in (job["stream_folder"], job["stream_name"])
 
-def select_gpu_slots(
-    devices: list[dict], max_parallel: int, min_free_gib: float,
-) -> tuple[list[int], str, str | None]:
-    """Choose GPU slots from `devices` ({index, free_gib, ...} dicts).
 
-    Returns (slots, policy note, warning or None).
-    * max_parallel == 0 (auto): one slot per GPU with free >= min_free_gib;
-      if none qualifies, one slot on the GPU with most free VRAM + warning.
-    * max_parallel == 1: one slot on the GPU with most free VRAM.
-    * max_parallel > 1: that many slots round-robined over GPUs, most free first.
+def task_key(job: dict) -> str:
+    """One `--list-tasks` line: `<animal>/<session>/<stream folder>`."""
+    return f"{job['animal']}/{job['session_name']}/{job['stream_folder']}"
+
+
+# ── Host resources ─────────────────────────────────────────────────────────────
+
+def available_cpus() -> int:
+    """CPUs this process may run on (respects SLURM cgroups and `taskset`)."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _cgroup_memory_left_bytes() -> int | None:
+    """Memory left under this process's cgroup v2 limit, or None if unlimited."""
+    try:
+        lines = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    rel = next((ln.split(":", 2)[2] for ln in lines if ln.startswith("0::")), None)
+    if rel is None:
+        return None
+    best = None
+    d = Path("/sys/fs/cgroup") / rel.lstrip("/")
+    root = Path("/sys/fs/cgroup")
+    while True:                              # the tightest limit on the way up
+        try:
+            limit = (d / "memory.max").read_text().strip()
+            if limit != "max":
+                used = int((d / "memory.current").read_text().strip())
+                left = int(limit) - used
+                best = left if best is None else min(best, left)
+        except (OSError, ValueError):
+            pass
+        if d == root or d == d.parent:
+            break
+        d = d.parent
+    return best
+
+
+def available_ram_gib() -> float | None:
+    """RAM this run may still use: the smallest of MemAvailable, the cgroup
+    limit and SLURM's --mem. None when none of them can be read."""
+    cands: list[float] = []
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemAvailable:"):
+                cands.append(int(ln.split()[1]) * 1024 / GIB)
+    except (OSError, ValueError, IndexError):
+        pass
+    left = _cgroup_memory_left_bytes()
+    if left is not None:
+        cands.append(left / GIB)
+    mem_mb = os.environ.get("SLURM_MEM_PER_NODE")
+    if mem_mb and mem_mb.isdigit():
+        cands.append(int(mem_mb) / 1024)
+    return min(cands) if cands else None
+
+
+# ── Capacity planning: how many sorts run at once, and where ───────────────────
+
+# Free GPU memory kept back on every GPU: CUDA context of the parent and
+# desktop/driver use that comes and goes.
+GPU_RESERVE_GIB = 1.0
+# One busy core per Kilosort4 process, plus room for the recording.dat writes.
+CPUS_PER_SORT = 2
+# The main pipeline process (measured 1.4 GiB peak).
+PARENT_RAM_GIB = 2.0
+
+
+@dataclass
+class CapacityPlan:
+    per_gpu:          dict[int, int]     # GPU index → concurrent sorts on it
+    binding:          str                # what set the total: gpu, cpu, ram or user
+    note:             str                # one line for the start-up panel
+    warnings:         list[str]
+    threads_per_sort: int                # torch CPU threads in each sort process
+
+    @property
+    def total(self) -> int:
+        return sum(self.per_gpu.values())
+
+
+class CapacityError(RuntimeError):
+    """No GPU can take a sort."""
+
+
+def gpu_slots_for(free_gib: float, cfg: PipelineConfig) -> int:
+    """Concurrent sorts a GPU with `free_gib` free gets in auto mode."""
+    if free_gib < cfg.min_gpu_gib:
+        return 0
+    by_budget = int((free_gib - GPU_RESERVE_GIB) // cfg.vram_per_sort_gib)
+    return min(cfg.max_sorts_per_gpu, max(1, by_budget))
+
+
+def plan_capacity(devices: list[dict], cpus: int, ram_gib: float | None,
+                  cfg: PipelineConfig) -> CapacityPlan:
+    """Decide how many sorts run at once on each GPU. Pure: no GPU calls.
+
+    `devices` are {index, free_gib, ...} dicts (free memory at start-up).
+
+    * Auto (`max_parallel` 0): each GPU with ≥ `min_gpu_gib` free gets
+      min(`max_sorts_per_gpu`, max(1, ⌊(free − 1 GiB) / `vram_per_sort_gib`⌋))
+      slots. The total is then capped by CPU (`cpus` ÷ 2) and RAM
+      ((`ram_gib` − 2) ÷ `ram_per_sort_gib`); slots are taken from the GPU
+      with the most. No qualifying GPU → CapacityError.
+    * `max_parallel` N > 0: exactly N slots, round-robin over all GPUs, most
+      free first. Caps only warn.
+
+    Never touches sorting parameters: it only decides when and where.
     """
     if not devices:
-        raise RuntimeError("No CUDA devices available")
+        raise CapacityError("No CUDA devices available")
     by_free = sorted(devices, key=lambda d: d["free_gib"], reverse=True)
-    best = by_free[0]
+    cpu_cap = max(1, cpus // CPUS_PER_SORT)
+    ram_cap = (max(1, int((ram_gib - PARENT_RAM_GIB) // cfg.ram_per_sort_gib))
+               if ram_gib is not None else None)
+    warnings: list[str] = []
 
-    if max_parallel > 0:
-        order = [d["index"] for d in by_free]
-        slots = [order[i % len(order)] for i in range(max_parallel)]
-        note = f"user override: max_parallel={max_parallel}"
-        return slots, note, None
+    if cfg.max_parallel > 0:
+        per_gpu: dict[int, int] = {}
+        for i in range(cfg.max_parallel):
+            g = by_free[i % len(by_free)]["index"]
+            per_gpu[g] = per_gpu.get(g, 0) + 1
+        if ram_cap is not None and cfg.max_parallel > ram_cap:
+            warnings.append(
+                f"max_parallel={cfg.max_parallel} may exceed RAM: {ram_gib:.0f} GiB available "
+                f"fits about {ram_cap} sort(s) at {cfg.ram_per_sort_gib:g} GiB each.")
+        for g, n in per_gpu.items():
+            free = next(d["free_gib"] for d in devices if d["index"] == g)
+            if n * cfg.vram_per_sort_gib > free:
+                warnings.append(
+                    f"GPU {g}: {n} sort(s) × {cfg.vram_per_sort_gib:g} GiB > {free:.1f} GiB free; "
+                    f"an out-of-memory sort is retried alone at the same settings.")
+        note = f"user override: max_parallel={cfg.max_parallel}"
+        total = cfg.max_parallel
+        return CapacityPlan(dict(sorted(per_gpu.items())), "user", note, warnings,
+                            max(2, cpus // total))
 
-    ok = [d for d in devices if d["free_gib"] >= min_free_gib]
-    if ok:
-        slots = [d["index"] for d in ok]
-        note = (f"auto: {len(ok)} of {len(devices)} GPU(s) have ≥ {min_free_gib:g} GiB free "
-                f"→ one slot each")
-        return slots, note, None
+    per_gpu = {d["index"]: gpu_slots_for(d["free_gib"], cfg) for d in devices}
+    per_gpu = {g: n for g, n in per_gpu.items() if n > 0}
+    if not per_gpu:
+        listing = ", ".join(f"GPU {d['index']} has {d['free_gib']:.1f} GiB free" for d in by_free)
+        raise CapacityError(
+            f"No GPU has the {cfg.min_gpu_gib:g} GiB free memory a sort needs (min_gpu_gib): "
+            f"{listing}. Free GPU memory (check nvidia-smi) or use a larger GPU.")
 
-    note = f"auto: no GPU has ≥ {min_free_gib:g} GiB free → one slot on GPU {best['index']}"
-    warning = (
-        f"GPU {best['index']} has {best['free_gib']:.1f} GiB free, below "
-        f"min_free_vram_gib={min_free_gib:g}. Sorting will run serially on it and "
-        f"shanks may fail with CUDA OOM. Free VRAM, use a larger GPU, or lower "
-        f"min_free_vram_gib if you know this recording fits."
-    )
-    return [best["index"]], note, warning
+    gpu_total = sum(per_gpu.values())
+    caps = [("gpu", gpu_total), ("cpu", cpu_cap)]
+    if ram_cap is not None:
+        caps.append(("ram", ram_cap))
+    binding, total = min(caps, key=lambda c: c[1])   # ties keep "gpu" (listed first)
+    free_of = {d["index"]: d["free_gib"] for d in devices}
+    while sum(per_gpu.values()) > total:
+        g = max(per_gpu, key=lambda i: (per_gpu[i], -free_of[i]))
+        per_gpu[g] -= 1
+        if per_gpu[g] == 0:
+            del per_gpu[g]
+
+    parts = [f"GPU {g}: {n} at a time" for g, n in sorted(per_gpu.items())]
+    note = (f"auto: {'; '.join(parts)} (budget {cfg.vram_per_sort_gib:g} GiB per sort, "
+            f"max {cfg.max_sorts_per_gpu} per GPU)")
+    if binding == "cpu":
+        note += f"; limited by CPU: {cpus} core(s) ÷ {CPUS_PER_SORT}"
+    elif binding == "ram":
+        note += f"; limited by RAM: {ram_gib:.0f} GiB ÷ {cfg.ram_per_sort_gib:g} GiB per sort"
+    for g in sorted(per_gpu):
+        if free_of[g] < cfg.vram_per_sort_gib:
+            warnings.append(
+                f"GPU {g} has {free_of[g]:.1f} GiB free, below vram_per_sort_gib="
+                f"{cfg.vram_per_sort_gib:g}: shanks sort one at a time on it. A shank that "
+                f"runs out of memory fails; settings are never lowered to make it fit.")
+    return CapacityPlan(dict(sorted(per_gpu.items())), binding, note, warnings,
+                        max(2, cpus // total))
+
+
+def staged_files_at_once(total_slots: int) -> int:
+    """Shanks that can hold a recording.dat at once: every running sort plus
+    one written ahead while it waits for a GPU slot."""
+    return max(1, total_slots) + 1
 
 
 # ── Disk-space planning (decision 9) ───────────────────────────────────────────
@@ -413,7 +598,9 @@ def estimate_job_bytes(
 
     Each shank's `recording.dat` is raw_bytes × shank_ch / total_ch. With
     `keep_recording_dat` every pending shank keeps its file; otherwise only
-    the files of shanks sorting concurrently exist at once. +10 % margin.
+    `concurrent_slots` files exist at once (callers pass
+    `staged_files_at_once(slots)`: running sorts plus one written ahead).
+    +10 % margin.
     """
     if n_channels_total <= 0:
         return 0
