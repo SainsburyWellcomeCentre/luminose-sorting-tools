@@ -228,6 +228,20 @@ You only need to do this once.
    export UV_PYTHON_INSTALL_DIR=/ceph/python_envs/$USER/.uv-python  # compute nodes can see it
    ```
 
+   Then load them into your current shell and check that uv uses your
+   own folder:
+
+   ```bash
+   source ~/.bashrc        # or ~/.zshrc
+   uv cache dir            # must print /ceph/python_envs/<your-user>/.uv-cache
+   ```
+
+   If it prints another path, something else sets the cache after your
+   lines: another `UV_CACHE_DIR` line in `~/.bashrc`, the uv module
+   (`module show uv`), or `cache-dir` in `~/.config/uv/uv.toml`. Remove
+   it or move your lines after it. A cache that another user created fails
+   with `Permission denied`.
+
 3. **Clone the repo and create the environment.**
 
    ```bash
@@ -247,7 +261,34 @@ Good to know:
 - Jobs only activate the environment; they don't need the uv module.
 - The environment can live elsewhere. Use that path in step 3, then pass
   it on each submission: `LST_ENV=<path> <repo>/slurm/submit.sh ...`.
-- To update after `git -C <repo> pull`, run the same `uv sync` line again.
+
+### Update on the HPC
+
+First wait until none of your sorting jobs are queued or running
+(`squeue --me`). A job that hasn't started yet runs the code and
+environment as they are when it starts, so updating midway mixes versions
+within one array. Then pull the new code and bring the environment in line
+with it:
+
+```bash
+module load uv
+git -C <repo> pull
+UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked --project <repo>
+```
+
+Then run the environment check again
+([Check the setup on the HPC](#check-the-setup-on-the-hpc)).
+
+Good to know:
+
+- Always run `uv sync` after a pull, even if you think only the scripts
+  changed. A pull can change `uv.lock`, and the check reports any package
+  that no longer matches.
+- Your run config and params file live outside the repo, so a pull leaves
+  them alone. Changed defaults in `sorting_params.default.yml` apply from
+  the next run. Shanks that are already sorted are not re-sorted.
+- If you installed the environment somewhere else, use that path in the
+  `uv sync` line.
 
 ### Check the setup on the HPC
 
@@ -374,7 +415,6 @@ Good to know:
 
 - The environment is created in `<repo>/.venv`, uv's default. Deleting the
   clone deletes it too.
-- To update after `git -C <repo> pull`, run the same `uv sync` line again.
 - Instead of activating, you can prefix a command with
   `uv run --project <repo>`, e.g.
   `uv run --project <repo> python <repo>/01_run_kilosort4.py -f ...`.
@@ -389,6 +429,29 @@ Good to know:
 
 `environment.yml` (conda) still works as a fallback for this release. It
 does not use the lock file.
+
+### Update on a workstation
+
+Wait until no run is in progress, then pull the new code and bring the
+environment in line with it:
+
+```bash
+git -C <repo> pull
+uv sync --locked --project <repo>
+```
+
+Then run the environment check again
+([Check the setup on a workstation](#check-the-setup-on-a-workstation)).
+
+Good to know:
+
+- Always run `uv sync` after a pull: a pull can change `uv.lock`.
+  (`uv run --project <repo>` syncs by itself.)
+- If you put the environment elsewhere, use the same
+  `UV_PROJECT_ENVIRONMENT=<path>` prefix as when installing.
+- Your run config and params file live outside the repo, so a pull leaves
+  them alone. Changed defaults in `sorting_params.default.yml` apply from
+  the next run. Shanks that are already sorted are not re-sorted.
 
 ### Check the setup on a workstation
 
@@ -554,6 +617,12 @@ Each entry gives the message or symptom, then its cause and the fix.
   No environment at the default path. Install it
   ([Install on the HPC](#install-on-the-hpc)) or pass `LST_ENV=<path>`.
 
+- **`uv sync` fails with `failed to open file …/.uv_cache/…: Permission denied`**
+
+  uv is using a cache that another user created. Point it at your own
+  folder and check with `uv cache dir` (step 2 of
+  [Install on the HPC](#install-on-the-hpc)), then run `uv sync` again.
+
 - **`Not an array job`** or **`TASK_FILE is not set`**
 
   The job script was given to `sbatch` directly. Use
@@ -640,8 +709,9 @@ Each entry gives the message or symptom, then its cause and the fix.
 
 - **Package `FAIL … pyproject.toml pins …` in the check**
 
-  The environment is out of date. Re-run the `uv sync --locked` line from
-  the install steps.
+  The environment is out of date, usually after a `git pull`. Run the
+  `uv sync --locked` line again ([Update on the HPC](#update-on-the-hpc),
+  [Update on a workstation](#update-on-a-workstation)).
 
 - **`Could not load the Qt platform plugin "xcb"`**
 
