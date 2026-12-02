@@ -46,10 +46,17 @@ main
 `iter_session_dirs` lists the raw root, applies the `<animal>_*` prefix rule
 when `raw_data_path` has no `{animal}`, and then applies `session_matches`.
 `discover_jobs` takes the first `Record Node *`, asks neo for streams, and
-keeps those containing `Neuropix`. The stream folder (e.g.
-`Neuropix-PXI-110.ProbeA`) is found per session, so a probe on a different
-PXI slot is still found. Skipped folders are reported on stderr, which keeps
-stdout clean for `--list-tasks`.
+keeps the probe streams (`is_probe_stream`): a folder name that matches
+`Neuropix-PXI-<id>.Probe<letter>` (PXI basestation, usually with an NI-DAQ
+card for sync) or `OneBox-<id>.Probe<letter>` (OneBox). The NI-DAQ stream
+(`NI-DAQmx-<id>.<card>`) and the OneBox ADC stream (`OneBox-<id>.OneBox-ADC`)
+are left out. Everything after discovery is the same for both sources:
+SpikeInterface reads the probe, gains and `inter_sample_shift` from
+`settings.xml` either way. The stream folder is found per session, so a
+probe on a different PXI slot is still found, and it names the output
+folder (`<session>/<stream>/`), which keeps the link to the raw data.
+Skipped folders are reported on stderr with the streams that were found,
+which keeps stdout clean for `--list-tasks`.
 
 ## Preprocessing
 

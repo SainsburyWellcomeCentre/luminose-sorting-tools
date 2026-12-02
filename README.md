@@ -1,7 +1,7 @@
 # luminose-sorting-tools
 
 Spike sorting for multi-shank [Neuropixels 2.0][np2] recordings made with
-[Open Ephys][oe-binary].
+[Open Ephys][oe-binary], from a PXI basestation (with an NI-DAQ) or a OneBox.
 
 [SpikeInterface][si-docs] prepares each recording and [Kilosort4][ks-docs]
 sorts it, each shank separately. It runs on the SWC HPC cluster (SLURM) or on
@@ -35,7 +35,11 @@ a workstation with an NVIDIA GPU, from the same config file.
 
 The pipeline finds sessions in your raw data folder. A session is any
 folder that contains an Open Ephys `Record Node *` folder. Each Neuropixels
-probe in it (a "stream") goes through three steps:
+probe in it (a "stream") goes through three steps. A probe stream is named
+`Neuropix-PXI-<id>.Probe<letter>` when recorded through a PXI basestation and
+`OneBox-<id>.Probe<letter>` when recorded through a OneBox; both are sorted
+the same way. Other streams, such as the NI-DAQ card or the OneBox ADC
+inputs, are not sorted.
 
 1. **Phase-shift correction.** An NP2.0 probe reads its channels in turn,
    not all at once. [`phase_shift`][si-phase-shift] moves every channel onto
@@ -135,7 +139,7 @@ what Kilosort4 sorted: phase-shifted, with bad channels removed. Pass it to
 
 | | |
 |---|---|
-| Data | Open Ephys Binary: `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/Neuropix-*/` |
+| Data | Open Ephys Binary: `<raw-root>/<session>/Record Node */experiment*/recording*/continuous/<stream>/`, where `<stream>` is `Neuropix-PXI-<id>.Probe<letter>` (PXI basestation) or `OneBox-<id>.Probe<letter>` (OneBox) |
 | GPU | NVIDIA, with at least 5 GiB free; each 8 GiB more lets one more shank run at once ([`vram_per_sort_gib`](#run-config-keys)) |
 | Driver | Supports CUDA 12.8 (R570 or newer) |
 | Disk | About the raw size of each session, with `keep_recording_dat: true` ([Outputs](#outputs-and-curation)) |
@@ -326,7 +330,7 @@ A relative config path is read from your current folder. `submit.sh` then:
 
 1. writes the task list to `<repo>/slurm/logs/<timestamp>_tasks.txt`,
    one `<animal>/<session>/<stream>` per line (a stream is one probe, e.g.
-   `Neuropix-PXI-110.ProbeA`), one line per array job. The list is fixed
+   `Neuropix-PXI-110.ProbeA` or `OneBox-100.ProbeA`), one line per array job. The list is fixed
    at submission, so sessions added later can't shift which job sorts
    which probe;
 2. prints the estimated disk space needed and the free space;
@@ -557,7 +561,7 @@ Good to know:
 ```
 <output_path>/
   logs/run_kilosort4_<tag>.log
-  <session>/<stream>/                    e.g. Neuropix-PXI-110.ProbeA
+  <session>/<stream>/                    e.g. Neuropix-PXI-110.ProbeA or OneBox-100.ProbeA
     preprocessing_report.json            per-shank status, unit counts, attempts, provenance
     logs/sort_<tag>.log
     .sort.lock                           only while a run is sorting this session
@@ -758,7 +762,9 @@ Each entry gives the message or symptom, then its cause and the fix.
 - **A session or probe is missing from `--list-tasks`**
 
   Wrong path, `animals` or `sessions`; no `Record Node *` folder; or no
-  Neuropixels stream. The reason is printed on stderr.
+  Neuropixels probe stream (`Neuropix-PXI-<id>.Probe<letter>` or
+  `OneBox-<id>.Probe<letter>`). The reason, with the streams that were
+  found, is printed on stderr.
 
 - **`unknown kilosort4 keys [...]`**
 
@@ -802,7 +808,7 @@ Each entry gives the message or symptom, then its cause and the fix.
 | `--overwrite` | Sort shanks again even if they already have results |
 | `--animal ID` | Only this animal (must be listed in `animals`) |
 | `--session NAME` | Only this exact session folder; replaces `sessions` |
-| `--stream NAME` | Only this probe, by stream folder name (e.g. `Neuropix-PXI-110.ProbeA`) |
+| `--stream NAME` | Only this probe, by stream folder name (e.g. `Neuropix-PXI-110.ProbeA` or `OneBox-100.ProbeA`) |
 | `--max-parallel N` | Replaces `max_parallel` |
 | `--vram-per-sort GIB` | Replaces `vram_per_sort_gib` (old name `--min-free-vram` still works) |
 | `--list-tasks` | Print one `<animal>/<session>/<stream>` per line and exit (fast, no GPU) |

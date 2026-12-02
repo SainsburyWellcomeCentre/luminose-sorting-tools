@@ -51,6 +51,10 @@ Change these only when asked to explicitly. Mechanisms:
   importing spikeinterface at module level. `--list-tasks` runs on login
   nodes.
 - Warnings that must not pollute stdout go through `pc.warn` (stderr).
+- Probe streams are recognised in one place, `pc.PROBE_STREAM_RE`
+  (`Neuropix-PXI-<id>.Probe<letter>` and `OneBox-<id>.Probe<letter>`).
+  Support for other acquisition hardware is added there, with a test in
+  `tests/test_config.py`; nothing downstream depends on the source name.
 - Sizes: bytes / 2**30, labelled GiB.
 - `clog(console_msg, log, file_msg=...)`: rich text to the terminal, plain
   text to the log.
@@ -109,7 +113,7 @@ uv run pytest    # from the repo; uv sync installs the dev group by default
 ```
 
 The tests need no GPU and no data. They cover the session and stream
-filters, run-config loading (including the renamed key), params merging
+filters, probe-stream discovery for PXI and OneBox recordings (neo stubbed), run-config loading (including the renamed key), params merging
 and validation, the disk estimate, the capacity planner (slot table for
 6–80 GB GPUs, CPU/RAM caps, overrides), `GpuBudgetPool` (admission,
 blocking, idle-GPU wait, shutdown), the OOM retry rules and attempt
@@ -226,3 +230,8 @@ Run after changing pipeline code, with a run config outside the repo:
   between sessions.
 - **`slurm:` config key removed.** SLURM is detected from `SLURM_JOB_ID`.
 - **conda/mamba replaced by uv** with a committed lock file.
+- **OneBox recordings supported.** Discovery kept streams containing
+  `Neuropix`, which skipped OneBox sessions (`OneBox-<id>.ProbeA`). It now
+  keeps `Neuropix-PXI-<id>.Probe<letter>` and `OneBox-<id>.Probe<letter>`
+  only, so NI-DAQ and OneBox ADC streams stay out. The output folder keeps
+  the real stream name for traceability to the raw data.

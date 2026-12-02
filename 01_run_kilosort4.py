@@ -1324,7 +1324,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", metavar="NAME",
                    help="Only this exact session folder; replaces the config's sessions list.")
     p.add_argument("--stream", metavar="NAME",
-                   help="Only this probe stream (folder name, e.g. Neuropix-PXI-100.ProbeA).")
+                   help="Only this probe stream (folder name, e.g. Neuropix-PXI-100.ProbeA "
+                        "or OneBox-100.ProbeA).")
     p.add_argument("--max-parallel", type=int, metavar="N",
                    help="Shanks sorted at once (0 = auto from GPU memory). Overrides max_parallel.")
     p.add_argument("--vram-per-sort", type=float, metavar="GIB",

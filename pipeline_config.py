@@ -341,6 +341,21 @@ def iter_session_dirs(cfg: PipelineConfig, animal: str, filters: list[str]) -> I
             yield d
 
 
+# Probe streams by acquisition hardware. Open Ephys names a probe stream
+# `<source>.Probe<letter>`; the source is `Neuropix-PXI-<id>` (PXI basestation,
+# usually with an NI-DAQ for sync) or `OneBox-<id>` (OneBox). Other streams
+# from the same sources (`OneBox-<id>.OneBox-ADC`, `NI-DAQmx-<id>.<card>`) are
+# not probes and are left out.
+PROBE_STREAM_RE = re.compile(r"(?:Neuropix-PXI|OneBox)-\d+\.Probe[A-Z]")
+
+
+def is_probe_stream(stream_name: str) -> bool:
+    """True for a Neuropixels probe stream from a PXI basestation or a OneBox.
+    Takes the neo stream name (`Record Node 101#OneBox-100.ProbeA`) or the
+    folder part alone."""
+    return PROBE_STREAM_RE.fullmatch(stream_name.split("#")[-1]) is not None
+
+
 def discover_jobs(cfg: PipelineConfig, animal: str, filters: list[str]) -> list[dict]:
     """One job per Neuropixels stream per session. Problems go to stderr."""
     jobs: list[dict] = []
@@ -359,9 +374,11 @@ def discover_jobs(cfg: PipelineConfig, animal: str, filters: list[str]) -> list[
         except Exception as exc:
             warn(f"[{animal}] {session_dir.name}: cannot read streams ({exc}), skipped")
             continue
-        npx = [s for s in streams if "Neuropix" in s]
+        npx = [s for s in streams if is_probe_stream(s)]
         if not npx:
-            warn(f"[{animal}] {session_dir.name}: no Neuropixels stream, skipped")
+            found = ", ".join(s.split("#")[-1] for s in streams) or "none"
+            warn(f"[{animal}] {session_dir.name}: no Neuropixels probe stream "
+                 f"(Neuropix-PXI-*.Probe* or OneBox-*.Probe*; found: {found}), skipped")
         for stream_name in npx:
             jobs.append({
                 "animal":          animal,
@@ -381,7 +398,8 @@ def short_session(session_name: str, animal: str) -> str:
 
 def stream_matches(job: dict, name: str | None) -> bool:
     """`--stream NAME` filter: NAME is the stream folder (e.g.
-    `Neuropix-PXI-100.ProbeA`, as in the output path) or the full stream name."""
+    `Neuropix-PXI-100.ProbeA` or `OneBox-100.ProbeA`, as in the output path)
+    or the full stream name."""
     return not name or name in (job["stream_folder"], job["stream_name"])
 
 

@@ -105,6 +105,55 @@ def test_stream_filter_and_task_key():
     assert pc.task_key(job) == "A1/A1_s1/Neuropix-PXI-100.ProbeA"
 
 
+@pytest.mark.parametrize("name,expected", [
+    ("Record Node 103#Neuropix-PXI-110.ProbeA", True),   # PXI basestation
+    ("Neuropix-PXI-100.ProbeB", True),
+    ("Record Node 105#OneBox-100.ProbeA", True),          # OneBox
+    ("OneBox-100.ProbeD", True),
+    ("Record Node 105#OneBox-100.OneBox-ADC", False),     # OneBox analog inputs
+    ("Record Node 103#NI-DAQmx-102.PXIe-6341", False),    # NI-DAQ sync card
+    ("Neuropix-PXI-100.ProbeA-LFP", False),               # NP1.0 split streams
+    ("Neuropix-PXI-100.ProbeA-AP", False),
+    ("Rhythm Data", False),
+    ("MyNeuropix-PXI-100.ProbeA", False),
+])
+def test_is_probe_stream(name, expected):
+    assert pc.is_probe_stream(name) is expected
+
+
+@pytest.mark.parametrize("streams,folders", [
+    # PXI + NI-DAQ rig
+    (["NI-DAQmx-102.PXIe-6341", "Neuropix-PXI-110.ProbeA"], ["Neuropix-PXI-110.ProbeA"]),
+    # OneBox rig
+    (["OneBox-100.OneBox-ADC", "OneBox-100.ProbeA"], ["OneBox-100.ProbeA"]),
+    (["OneBox-100.OneBox-ADC", "OneBox-100.ProbeA", "OneBox-100.ProbeB"],
+     ["OneBox-100.ProbeA", "OneBox-100.ProbeB"]),
+    (["NI-DAQmx-102.PXIe-6341"], []),
+])
+def test_discover_jobs_pxi_and_onebox(tmp_path, monkeypatch, capsys, streams, folders):
+    import spikeinterface.extractors as se
+
+    node = tmp_path / "A1" / "A1_s1" / "Record Node 105"
+    node.mkdir(parents=True)
+
+    def fake_get_neo_streams(fmt, path):
+        assert fmt == "openephysbinary" and path == str(node)
+        names = [f"Record Node 105#{s}" for s in streams]
+        return names, [str(i) for i in range(len(names))]
+
+    monkeypatch.setattr(se, "get_neo_streams", fake_get_neo_streams)
+    cfg = pc.PipelineConfig(animals=["A1"], raw_data_path=str(tmp_path / "{animal}"), output_path="/o")
+    jobs = pc.discover_jobs(cfg, "A1", [])
+    assert [j["stream_folder"] for j in jobs] == folders
+    for j in jobs:
+        assert j["stream_name"] == f"Record Node 105#{j['stream_folder']}"
+        assert j["record_node_dir"] == str(node)
+        assert pc.task_key(j) == f"A1/A1_s1/{j['stream_folder']}"
+        assert pc.session_out_dir(pc.Path("/o"), j) == pc.Path("/o/A1_s1") / j["stream_folder"]
+    err = capsys.readouterr().err
+    assert ("no Neuropixels probe stream" in err) is (not folders)
+
+
 def test_available_cpus_respects_affinity(monkeypatch):
     monkeypatch.setattr(pc.os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
     assert pc.available_cpus() == 3

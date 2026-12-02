@@ -12,7 +12,10 @@ over the exact git commands.
 ## What this is
 
 A Kilosort4 (via SpikeInterface 0.104.3) spike-sorting pipeline for
-multi-shank Neuropixels 2.0 Open Ephys recordings. It runs on a GPU
+multi-shank Neuropixels 2.0 Open Ephys recordings, acquired through a PXI
+basestation with an NI-DAQ (`Neuropix-PXI-<id>.ProbeA` streams) or a OneBox
+(`OneBox-<id>.ProbeA`). Both are handled identically after discovery
+(`pc.is_probe_stream`); output folders keep the real stream name. It runs on a GPU
 workstation or as a SLURM array (one task per probe stream). Package name:
 `luminose-sorting-tools`. Environment: uv with `uv.lock`. On a
 workstation (and for development) the venv is uv's default `<repo>/.venv`
