@@ -79,7 +79,16 @@ environment is uv's default `<repo>/.venv`. On the HPC it lives at
 must see it and home quotas are small. `slurm/_activate_env.sh` activates
 that path (override with `LST_ENV`) and never looks at `<repo>/.venv`. Keep
 README "Install on the HPC" and "Install on a workstation" consistent with
-this split.
+this split, and the "Update" and "Uninstall" sections of each with their
+install steps.
+
+uv on the HPC: users run `module load uv` by hand before any uv command,
+never in `~/.bashrc`. The module sets `UV_CACHE_DIR` to the shared cache
+`/ceph/python_envs/.uv-cache` (on the same filesystem as the environments,
+so uv hardlinks) and a per-user `UV_PYTHON_INSTALL_DIR`. Users may also
+export both themselves; the docs keep the cache on the shared path. Jobs
+never need the module: they only activate the environment. Never tell users
+to run `uv cache clean` on the HPC, since that cache is shared.
 
 - `spikeinterface`, `kilosort` and `neo` are pinned exactly. neo 0.14.5+
   removed the `load_sync_channel` argument that SpikeInterface 0.104.3

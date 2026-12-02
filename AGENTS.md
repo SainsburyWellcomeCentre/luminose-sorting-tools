@@ -18,8 +18,11 @@ workstation or as a SLURM array (one task per probe stream). Package name:
 workstation (and for development) the venv is uv's default `<repo>/.venv`
 (run tests with `uv run pytest`). On the HPC it lives outside
 the repo, at the default path in `slurm/_activate_env.sh`, which the SLURM
-scripts activate (`LST_ENV` overrides it); jobs never use `<repo>/.venv`. Details: docs/development.md
-("Dependencies").
+scripts activate (`LST_ENV` overrides it); jobs never use `<repo>/.venv`.
+HPC users run `module load uv` by hand before uv commands (not in
+`~/.bashrc`); it sets a shared uv cache. README has Install, Update and
+Uninstall sections for both the HPC and a workstation; keep them in step.
+Details: docs/development.md ("Dependencies").
 
 ## Files
 

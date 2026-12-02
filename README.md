@@ -212,38 +212,34 @@ Below, `<repo>` is the folder you cloned the repository into, for example
 
 ### Install on the HPC
 
-You only need to do this once.
+You only need to do this once, except `module load uv`, which you run
+again in each new shell where you use uv.
 
-1. **Load uv and give it your own folders.** Add these lines to
-   `~/.bashrc` (or `~/.zshrc`), in this order. They apply to every uv
-   project you use.
+1. **Load uv.** Run this before you use uv (to install, update or
+   uninstall). Don't put `module load uv` in `~/.bashrc`; load it only
+   when you need uv.
 
    ```bash
-   module load uv                                                   # if the name differs: module avail uv
-   export UV_CACHE_DIR=/ceph/python_envs/$USER/.uv-cache           # same filesystem as the envs, so uv can hardlink
+   module load uv          # if the name differs: module avail uv
+   uv cache dir            # should print /ceph/python_envs/.uv-cache
+   ```
+
+   The module sets uv's folders for you: `UV_CACHE_DIR` to
+   `/ceph/python_envs/.uv-cache`, a cache shared by all users on the same
+   filesystem as the environments (so uv can hardlink files instead of
+   copying them), and `UV_PYTHON_INSTALL_DIR` to a folder of your own
+   under `/ceph/python_envs/` that compute nodes can see.
+
+   You can also export these folders yourself, for example in
+   `~/.bashrc`, so they are written down and apply even without the
+   module. Keep the cache on the shared path:
+
+   ```bash
+   export UV_CACHE_DIR=/ceph/python_envs/.uv-cache                  # shared; same filesystem as the envs, so uv can hardlink
    export UV_PYTHON_INSTALL_DIR=/ceph/python_envs/$USER/.uv-python  # compute nodes can see it
    ```
 
-   The order matters: the uv module sets its own `UV_CACHE_DIR`, a
-   folder shared by all users, so the exports must come after it. uv
-   expects to own its cache, and a shared one fails for everyone except
-   the user who filled it first. For the same reason, don't run
-   `module load uv` again by hand later; if you do, run
-   `source ~/.bashrc` afterwards.
-
-2. **Check the setup.** Load the lines into your current shell and check
-   that uv uses your own folder:
-
-   ```bash
-   source ~/.bashrc        # or ~/.zshrc
-   uv cache dir            # must print /ceph/python_envs/<your-user>/.uv-cache
-   ```
-
-   If it prints another path, something sets the cache after your lines,
-   such as a later `module load uv` or `UV_CACHE_DIR` line in
-   `~/.bashrc`. Remove it or move your lines after it.
-
-3. **Clone the repo and create the environment.**
+2. **Clone the repo and create the environment.**
 
    ```bash
    git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git <repo>
@@ -260,7 +256,7 @@ Good to know:
   `<repo>/.venv` (in your home quota), which jobs never use. (The
   workstation instructions use `<repo>/.venv` on purpose.)
 - Jobs only activate the environment; they don't need the uv module.
-- The environment can live elsewhere. Use that path in step 3, then pass
+- The environment can live elsewhere. Use that path in step 2, then pass
   it on each submission: `LST_ENV=<path> <repo>/slurm/submit.sh ...`.
 
 ### Update on the HPC
@@ -272,6 +268,7 @@ within one array. Then pull the new code and bring the environment in line
 with it:
 
 ```bash
+module load uv
 git -C <repo> pull
 UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked --project <repo>
 ```
@@ -394,6 +391,33 @@ shows as `FAILED` with `ExitCode 3:0`. See also [Logs](#logs) and
 [Exit codes](#exit-codes). For `sbatch` flags, see the
 [SLURM docs][slurm-sbatch].
 
+### Uninstall on the HPC
+
+First make sure none of your sorting jobs are queued or running
+(`squeue --me`). Then delete the environment and the clone:
+
+```bash
+rm -rf /ceph/python_envs/$USER/luminose-sorting-tools   # the environment
+rm -rf <repo>                                           # the code, including slurm/logs/
+```
+
+Good to know:
+
+- This leaves your data alone: the raw data, the sorted output under
+  `output_path`, your run config and your params file all live outside
+  the repo and the environment. Copy anything you want to keep from
+  `<repo>/slurm/logs/` first.
+- If you installed the environment somewhere else, delete that path
+  instead.
+- Don't run `uv cache clean`: the cache at `/ceph/python_envs/.uv-cache`
+  is shared by all users, and it holds nothing that belongs only to you.
+- The Python that uv installed for you stays in
+  `/ceph/python_envs/$USER/.uv-python`, where other uv projects of yours
+  may use it. If none do, remove it with `module load uv`, then
+  `uv python uninstall --all`.
+- If you added the `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` exports to
+  `~/.bashrc` and use uv for nothing else, delete those lines.
+
 ---
 
 ## Running on a workstation
@@ -498,6 +522,31 @@ What to expect:
 The terminal shows progress, and the same goes to the [log files](#logs).
 `nvidia-smi` shows GPU use. The [exit code](#exit-codes) tells you how the
 run ended.
+
+### Uninstall on a workstation
+
+Wait until no run is in progress, then delete the clone. The environment
+is inside it (`<repo>/.venv`), so it goes too:
+
+```bash
+rm -rf <repo>
+```
+
+Good to know:
+
+- This leaves your data alone: the raw data, the sorted output under
+  `output_path`, your run config and your params file all live outside
+  the repo.
+- If you put the environment elsewhere with `UV_PROJECT_ENVIRONMENT`,
+  delete that folder as well.
+- uv keeps downloaded packages in its cache (`uv cache dir` prints where;
+  torch alone is several GB). `uv cache prune` removes stale entries;
+  `uv cache clean` empties the cache, so other uv projects download their
+  packages again on their next sync.
+- If uv installed a Python for this project, it stays for other uv
+  projects. `uv python list --only-installed` shows them, and
+  `uv python uninstall <version>` removes one.
+- To remove uv itself, follow the [uv uninstall instructions][uv-uninstall].
 
 ---
 
@@ -617,14 +666,20 @@ Each entry gives the message or symptom, then its cause and the fix.
   No environment at the default path. Install it
   ([Install on the HPC](#install-on-the-hpc)) or pass `LST_ENV=<path>`.
 
+- **`uv: command not found`**
+
+  The uv module isn't loaded in this shell. Run `module load uv`
+  ([Install on the HPC](#install-on-the-hpc)).
+
 - **`uv sync` can't read or write files in the uv cache**
 
-  uv is using a cache shared with other users, usually because
-  `module load uv` ran after your own `UV_CACHE_DIR` export. Fix the
-  order in `~/.bashrc`, run `source ~/.bashrc`, and check with
-  `uv cache dir` (steps 1 and 2 of
-  [Install on the HPC](#install-on-the-hpc)). If a failed sync left a
-  `<repo>/.venv` behind, delete it, then run the `uv sync` line again.
+  Check that `uv cache dir` prints `/ceph/python_envs/.uv-cache`; if it
+  prints another path, something else sets `UV_CACHE_DIR` (look in
+  `~/.bashrc`). If the path is right, the shared cache's permissions are
+  wrong: tell the HPC admins. Until they fix it, you can use a cache of
+  your own by putting `UV_CACHE_DIR=/ceph/python_envs/$USER/.uv-cache` in
+  front of the `uv sync` line. If a failed sync left a `<repo>/.venv`
+  behind, delete it, then run the `uv sync` line again.
 
 - **`Not an array job`** or **`TASK_FILE is not set`**
 
@@ -856,4 +911,5 @@ Rules the pipeline enforces:
 [sigui-github]: https://github.com/SpikeInterface/spikeinterface-gui
 [ibl-repro]: https://www.internationalbrainlab.com/repro-ephys
 [uv-install]: https://docs.astral.sh/uv/getting-started/installation/
+[uv-uninstall]: https://docs.astral.sh/uv/getting-started/installation/#uninstallation
 [slurm-sbatch]: https://slurm.schedmd.com/sbatch.html
