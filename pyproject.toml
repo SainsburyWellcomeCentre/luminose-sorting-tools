@@ -13,7 +13,7 @@ version = "0.2.0"
 description = "Kilosort4 spike-sorting pipeline for multi-shank Neuropixels 2.0 Open Ephys recordings, run via SpikeInterface on a workstation or a SLURM cluster."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
-authors = [{ name = "Sthitapati Pati" }]
+authors = [{ name = "Sthitapranjya Pati" }]
 keywords = ["neuropixels", "spike-sorting", "kilosort4", "spikeinterface", "electrophysiology", "open-ephys"]
 classifiers = [
     "Programming Language :: Python :: 3",
