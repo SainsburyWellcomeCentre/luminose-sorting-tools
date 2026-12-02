@@ -239,8 +239,8 @@ You only need to do this once.
    If it prints another path, something else sets the cache after your
    lines: another `UV_CACHE_DIR` line in `~/.bashrc`, the uv module
    (`module show uv`), or `cache-dir` in `~/.config/uv/uv.toml`. Remove
-   it or move your lines after it. A cache that another user created fails
-   with `Permission denied`.
+   it or move your lines after it. A cache shared with other users usually
+   fails, because uv expects to own its cache.
 
 3. **Clone the repo and create the environment.**
 
@@ -617,9 +617,9 @@ Each entry gives the message or symptom, then its cause and the fix.
   No environment at the default path. Install it
   ([Install on the HPC](#install-on-the-hpc)) or pass `LST_ENV=<path>`.
 
-- **`uv sync` fails with `failed to open file …/.uv_cache/…: Permission denied`**
+- **`uv sync` can't read or write files in the uv cache**
 
-  uv is using a cache that another user created. Point it at your own
+  uv is using a cache shared with other users. Point it at your own
   folder and check with `uv cache dir` (step 2 of
   [Install on the HPC](#install-on-the-hpc)), then run `uv sync` again.
 
