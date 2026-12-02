@@ -70,8 +70,16 @@ Change these only when asked to explicitly. Mechanisms:
 ```bash
 # edit pyproject.toml, then
 uv lock
-UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
+uv sync --locked    # from the repo; environment in <repo>/.venv
 ```
+
+Environment location: on a workstation (and for development), the
+environment is uv's default `<repo>/.venv`. On the HPC it lives at
+`/ceph/python_envs/$USER/luminose-sorting-tools`, because compute nodes
+must see it and home quotas are small. `slurm/_activate_env.sh` activates
+that path (override with `LST_ENV`) and never looks at `<repo>/.venv`. Keep
+README "Install on the HPC" and "Install on a workstation" consistent with
+this split.
 
 - `spikeinterface`, `kilosort` and `neo` are pinned exactly. neo 0.14.5+
   removed the `load_sync_channel` argument that SpikeInterface 0.104.3
@@ -88,8 +96,7 @@ UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked
 ## Tests
 
 ```bash
-source ~/python_envs/luminose-sorting-tools/bin/activate   # uv sync installs the dev group
-pytest
+uv run pytest    # from the repo; uv sync installs the dev group by default
 ```
 
 The tests need no GPU and no data. They cover the session and stream

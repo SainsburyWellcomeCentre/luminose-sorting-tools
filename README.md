@@ -240,6 +240,10 @@ Good to know:
 
 - Set `UV_PROJECT_ENVIRONMENT` on the command line as shown, not with
   `export`; an exported value would apply to all your uv projects.
+- On the HPC, always include the `UV_PROJECT_ENVIRONMENT=...` prefix. A
+  plain `uv sync` or `uv run` in the repo creates a second environment in
+  `<repo>/.venv` (in your home quota), which jobs never use. (The
+  workstation instructions use `<repo>/.venv` on purpose.)
 - Jobs only activate the environment; they don't need the uv module.
 - The environment can live elsewhere. Use that path in step 3, then pass
   it on each submission: `LST_ENV=<path> <repo>/slurm/submit.sh ...`.
@@ -362,14 +366,26 @@ works from any folder.
 
 ```bash
 git clone git@github.com:SainsburyWellcomeCentre/luminose-sorting-tools.git <repo>
-UV_PROJECT_ENVIRONMENT=~/python_envs/luminose-sorting-tools uv sync --locked --project <repo>
-source ~/python_envs/luminose-sorting-tools/bin/activate
+uv sync --locked --project <repo>
+source <repo>/.venv/bin/activate
 ```
 
-Set `UV_PROJECT_ENVIRONMENT` on the command line as shown, not with
-`export`, so it doesn't apply to your other uv projects. Any location
-works. To update after `git -C <repo> pull`, run the same `uv sync` line
-again.
+Good to know:
+
+- The environment is created in `<repo>/.venv`, uv's default. Deleting the
+  clone deletes it too.
+- To update after `git -C <repo> pull`, run the same `uv sync` line again.
+- Instead of activating, you can prefix a command with
+  `uv run --project <repo>`, e.g.
+  `uv run --project <repo> python <repo>/01_run_kilosort4.py -f ...`.
+  It also brings the environment up to date with `uv.lock` first.
+- To put the environment elsewhere (for example when the clone is on a
+  network drive or shared with other users), prefix the `uv sync` line
+  with `UV_PROJECT_ENVIRONMENT=<path>` and activate `<path>/bin/activate`
+  instead. Set it on the command line, not with `export`; an exported value
+  would apply to all your uv projects. Then use the same prefix on every
+  later `uv sync` and `uv run`, or uv creates a second environment in
+  `<repo>/.venv`.
 
 `environment.yml` (conda) still works as a fallback for this release. It
 does not use the lock file.

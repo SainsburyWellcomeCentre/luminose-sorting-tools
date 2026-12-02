@@ -14,8 +14,12 @@ over the exact git commands.
 A Kilosort4 (via SpikeInterface 0.104.3) spike-sorting pipeline for
 multi-shank Neuropixels 2.0 Open Ephys recordings. It runs on a GPU
 workstation or as a SLURM array (one task per probe stream). Package name:
-`luminose-sorting-tools`. Environment: uv with `uv.lock`; the venv lives
-outside the repo.
+`luminose-sorting-tools`. Environment: uv with `uv.lock`. On a
+workstation (and for development) the venv is uv's default `<repo>/.venv`
+(run tests with `uv run pytest`). On the HPC it lives outside
+the repo, at the default path in `slurm/_activate_env.sh`, which the SLURM
+scripts activate (`LST_ENV` overrides it); jobs never use `<repo>/.venv`. Details: docs/development.md
+("Dependencies").
 
 ## Files
 

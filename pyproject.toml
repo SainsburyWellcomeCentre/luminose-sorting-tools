@@ -1,5 +1,6 @@
 # Single source of truth for dependencies. Install with uv (README: Install on the HPC / on a workstation):
-#   UV_PROJECT_ENVIRONMENT=<env-path> uv sync --locked
+#   workstation: uv sync --locked --project <repo>     (environment in <repo>/.venv)
+#   HPC:         UV_PROJECT_ENVIRONMENT=<env-path> uv sync --locked --project <repo>   (path: README)
 # After editing dependencies: `uv lock`, then commit pyproject.toml + uv.lock.
 
 [build-system]
