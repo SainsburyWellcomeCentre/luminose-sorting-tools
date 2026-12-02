@@ -214,33 +214,34 @@ Below, `<repo>` is the folder you cloned the repository into, for example
 
 You only need to do this once.
 
-1. **Load uv.**
+1. **Load uv and give it your own folders.** Add these lines to
+   `~/.bashrc` (or `~/.zshrc`), in this order. They apply to every uv
+   project you use.
 
    ```bash
-   module load uv          # if the name differs: module avail uv
-   ```
-
-2. **Keep uv's files out of your home quota.** Add these lines to
-   `~/.bashrc` (or `~/.zshrc`). They apply to every uv project you use.
-
-   ```bash
+   module load uv                                                   # if the name differs: module avail uv
    export UV_CACHE_DIR=/ceph/python_envs/$USER/.uv-cache           # same filesystem as the envs, so uv can hardlink
    export UV_PYTHON_INSTALL_DIR=/ceph/python_envs/$USER/.uv-python  # compute nodes can see it
    ```
 
-   Then load them into your current shell and check that uv uses your
-   own folder:
+   The order matters: the uv module sets its own `UV_CACHE_DIR`, a
+   folder shared by all users, so the exports must come after it. uv
+   expects to own its cache, and a shared one fails for everyone except
+   the user who filled it first. For the same reason, don't run
+   `module load uv` again by hand later; if you do, run
+   `source ~/.bashrc` afterwards.
+
+2. **Check the setup.** Load the lines into your current shell and check
+   that uv uses your own folder:
 
    ```bash
    source ~/.bashrc        # or ~/.zshrc
    uv cache dir            # must print /ceph/python_envs/<your-user>/.uv-cache
    ```
 
-   If it prints another path, something else sets the cache after your
-   lines: another `UV_CACHE_DIR` line in `~/.bashrc`, the uv module
-   (`module show uv`), or `cache-dir` in `~/.config/uv/uv.toml`. Remove
-   it or move your lines after it. A cache shared with other users usually
-   fails, because uv expects to own its cache.
+   If it prints another path, something sets the cache after your lines,
+   such as a later `module load uv` or `UV_CACHE_DIR` line in
+   `~/.bashrc`. Remove it or move your lines after it.
 
 3. **Clone the repo and create the environment.**
 
@@ -271,7 +272,6 @@ within one array. Then pull the new code and bring the environment in line
 with it:
 
 ```bash
-module load uv
 git -C <repo> pull
 UV_PROJECT_ENVIRONMENT=/ceph/python_envs/$USER/luminose-sorting-tools uv sync --locked --project <repo>
 ```
@@ -619,9 +619,12 @@ Each entry gives the message or symptom, then its cause and the fix.
 
 - **`uv sync` can't read or write files in the uv cache**
 
-  uv is using a cache shared with other users. Point it at your own
-  folder and check with `uv cache dir` (step 2 of
-  [Install on the HPC](#install-on-the-hpc)), then run `uv sync` again.
+  uv is using a cache shared with other users, usually because
+  `module load uv` ran after your own `UV_CACHE_DIR` export. Fix the
+  order in `~/.bashrc`, run `source ~/.bashrc`, and check with
+  `uv cache dir` (steps 1 and 2 of
+  [Install on the HPC](#install-on-the-hpc)). If a failed sync left a
+  `<repo>/.venv` behind, delete it, then run the `uv sync` line again.
 
 - **`Not an array job`** or **`TASK_FILE is not set`**
 
